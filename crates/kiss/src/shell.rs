@@ -256,13 +256,18 @@ mod tests {
 
     fn sh() -> (Shell, Receiver<()>) {
         // SAFETY: tests in this module only read SHELL through `Shell::spawn`.
-        unsafe { std::env::set_var("SHELL", "/bin/sh") };
+        // KISS_TEST_SHELL picks another shell (CI's /bin/sh is dash; try it locally with /bin/dash).
+        let program = std::env::var("KISS_TEST_SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        unsafe { std::env::set_var("SHELL", program) };
         let (tx, rx) = mpsc::channel();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = tx.send(());
         });
         let env = [("KISS_TEST_VALUE".to_string(), "from-kiss".to_string()), ("PS1".to_string(), "$ ".to_string())];
-        (Shell::spawn(10, 60, &env, wake).expect("spawn /bin/sh"), rx)
+        let mut shell = Shell::spawn(10, 60, &env, wake).expect("spawn /bin/sh");
+        // Wait for the prompt, so that what we type is not echoed ahead of it.
+        wait_for(&mut shell, &rx, |s| s.contents().contains("$ "));
+        (shell, rx)
     }
 
     #[test]
@@ -310,8 +315,11 @@ mod tests {
         let mut real = vt100::Parser::new(nonzero(10), nonzero(60), 0);
         real.process(&full);
         assert_eq!(real.screen().contents(), shell.contents());
-        let col = real.screen().contents().lines().position(|l| l.starts_with("red plain")).unwrap() as u16;
-        assert_eq!(real.screen().cell(col, 0).unwrap().fgcolor(), vt100::Color::Idx(1));
+        let shown = real.screen().contents();
+        let (row, line) = shown.lines().enumerate().find(|(_, l)| l.contains("red plain")).unwrap();
+        let col = line.find("red plain").unwrap();
+        assert_eq!(real.screen().cell(row as u16, col as u16).unwrap().fgcolor(), vt100::Color::Idx(1));
+        assert_eq!(real.screen().cell(row as u16, col as u16 + 4).unwrap().fgcolor(), vt100::Color::Default);
         assert_eq!(real.screen().cursor_position(), shell.parser.screen().cursor_position());
 
         // Nothing changed: nothing to write.
@@ -321,7 +329,7 @@ mod tests {
 
         // A small change is a small update that lands on the same screen.
         shell.write(b"echo more\n");
-        wait_for(&mut shell, &rx, |s| s.contents().lines().any(|l| l == "more"));
+        wait_for(&mut shell, &rx, |s| s.contents().lines().any(|l| l.ends_with("more") && !l.contains("echo")));
         let mut diff = Vec::new();
         shell.render(&mut diff);
         assert!(!diff.is_empty() && diff.len() < full.len());

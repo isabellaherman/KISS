@@ -121,17 +121,24 @@ jobs:
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/kiss/Cargo.toml | head -1)"
           deb="$(basename "$(sh tools/make_deb.sh gnu/kiss "$version" ${{ matrix.arch }})")"
           dpkg-deb --info "$deb"
-          dpkg-deb --contents "$deb"
+          dpkg-deb --contents "$deb" | tee contents.txt
+          # One program, and directories with the permissions the system has.
+          if grep -v '^drwxr-xr-x root/root .* \./\(usr/\(bin/\)\?\)\?$' contents.txt | grep -v '^-rwxr-xr-x root/root .* \./usr/bin/kiss$'; then
+            echo "unexpected entries in the package"; exit 1
+          fi
           for image in debian:stable-slim ubuntu:22.04 ubuntu:24.04; do
             echo "::group::$image"
             docker run --rm -v "$PWD:/src:ro" "$image" sh -euc "
+              before=\"\$(stat -c '%a %U' / /usr /usr/bin)\"
               apt-get update -qq >/dev/null
               apt-get install -y -qq /src/$deb >/dev/null
               test \"\$(command -v kiss)\" = /usr/bin/kiss
               kiss --version
               kiss --selftest https://example.com
+              test \"\$(stat -c '%a %U' / /usr /usr/bin)\" = \"\$before\" || { echo 'installing changed system directories'; exit 1; }
               apt-get remove -y -qq kiss >/dev/null
-              if command -v kiss || [ -e /usr/bin/kiss ]; then echo 'kiss is still there'; exit 1; fi
+              # (Not 'command -v': the shell remembers where kiss was.)
+              if [ -e /usr/bin/kiss ] || dpkg -s kiss >/dev/null 2>&1; then echo 'kiss is still there'; exit 1; fi
               echo 'installed, ran and removed cleanly'"
             echo "::endgroup::"
           done

@@ -18,7 +18,9 @@ root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT INT TERM
 mkdir -p "$root/DEBIAN" "$root/usr/bin"
 cp "$binary" "$root/usr/bin/kiss"
-chmod 755 "$root/usr/bin/kiss" "$root/DEBIAN" "$root/usr" "$root/usr/bin"
+# mktemp makes the directory private, and the package records that for "/":
+# every directory in it must be an ordinary 755 one.
+chmod 755 "$root" "$root/usr/bin/kiss" "$root/DEBIAN" "$root/usr" "$root/usr/bin"
 
 # The binary is the portable glibc build: it needs nothing but the C library.
 cat > "$root/DEBIAN/control" <<CONTROL

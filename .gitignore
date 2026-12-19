@@ -1,0 +1,4 @@
+target/
+*.png
+# Build-only experiment (no code yet beyond the dependency); see README roadmap.
+spikes/servo-shot/

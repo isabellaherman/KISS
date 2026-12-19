@@ -1,0 +1,113 @@
+//! KISS Terminal: a fast, lightweight web browser that renders inside your terminal.
+
+mod app;
+mod engine;
+mod paint;
+mod tabs;
+mod term;
+mod ui;
+mod url_input;
+
+use app::{Options, PainterChoice};
+
+const HELP: &str = "\
+KISS Terminal - a fast, lightweight web browser inside your terminal
+
+USAGE
+    kiss [OPTIONS] [URL | SEARCH TERMS]
+
+OPTIONS
+    -t, --tab        Open in a new tab of the same terminal session
+                     (same host, same directory), keeping this shell free
+        --blocks     Draw with block characters (works in every terminal)
+        --kitty      Draw real pixels with the kitty graphics protocol
+        --iterm      Draw real pixels with iTerm2 inline images
+        --zoom N     Page zoom factor (default 1.0)
+        --fps N      Maximum frames per second (default 30)
+        --selftest   Load the URL without a terminal and print timings
+                     (add --png FILE to save what was rendered)
+    -h, --help       Show this help
+    -V, --version    Show the version
+
+KEYS
+    Ctrl+L address   Ctrl+R reload   Alt+Left/Right history
+    Alt+plus/minus zoom   Tab next link   Ctrl+Q quit
+";
+
+fn main() {
+    let mut opts = Options { url: None, painter: PainterChoice::Auto, fps: 30, zoom: 1.0 };
+    let mut tab = false;
+    let mut selftest = false;
+    let mut png: Option<String> = None;
+    let mut words: Vec<String> = Vec::new();
+    let mut forwarded: Vec<String> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    let fail = |msg: String| -> ! {
+        eprintln!("kiss: {msg}\nTry 'kiss --help'.");
+        std::process::exit(2);
+    };
+    while let Some(arg) = args.next() {
+        let mut number = |name: &str| -> f32 {
+            let value = args.next().unwrap_or_else(|| fail(format!("{name} needs a value")));
+            forwarded.push(name.to_string());
+            forwarded.push(value.clone());
+            value.parse().ok().filter(|n: &f32| *n > 0.0).unwrap_or_else(|| fail(format!("{name}: '{value}' is not a positive number")))
+        };
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return;
+            }
+            "-V" | "--version" => {
+                println!("kiss {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "-t" | "--tab" => tab = true,
+            "--blocks" | "--kitty" | "--iterm" => {
+                opts.painter = match arg.as_str() {
+                    "--blocks" => PainterChoice::Blocks,
+                    "--kitty" => PainterChoice::Kitty,
+                    _ => PainterChoice::Iterm,
+                };
+                forwarded.push(arg);
+            }
+            "--selftest" => selftest = true,
+            "--png" => png = Some(args.next().unwrap_or_else(|| fail("--png needs a file name".into()))),
+            "--zoom" => opts.zoom = number("--zoom"),
+            "--fps" => opts.fps = number("--fps") as u32,
+            "--" => words.extend(args.by_ref()),
+            flag if flag.starts_with('-') && flag.len() > 1 => fail(format!("unknown option '{flag}'")),
+            _ => words.push(arg),
+        }
+    }
+    if !words.is_empty() {
+        opts.url = Some(words.join(" "));
+    }
+
+    if selftest {
+        let target = opts.url.unwrap_or_else(|| fail("--selftest needs a URL".into()));
+        match app::selftest(&target, 1280, 800, png.as_deref()) {
+            Ok(()) => return,
+            Err(error) => {
+                eprintln!("kiss: selftest failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if tab {
+        forwarded.extend(opts.url.clone());
+        match tabs::open_in_tab(&forwarded) {
+            tabs::TabResult::Opened => return,
+            tabs::TabResult::Unavailable(reason) => {
+                eprintln!("kiss: {reason}; opening here instead.");
+            }
+        }
+    }
+
+    if let Err(error) = app::run(opts) {
+        term::tty::restore();
+        eprintln!("kiss: {error}");
+        std::process::exit(1);
+    }
+}

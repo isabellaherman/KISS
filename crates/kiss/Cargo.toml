@@ -1,0 +1,54 @@
+[package]
+name = "kiss"
+version = "0.1.0"
+edition = "2024"
+description = "KISS Terminal: a fast, lightweight web browser that renders inside your terminal"
+
+[[bin]]
+name = "kiss"
+path = "src/main.rs"
+
+[dependencies]
+# Light engine (Blitz: Stylo CSS + Taffy layout + Parley text + vello_cpu raster)
+blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["svg", "woff", "system-fonts"] }
+blitz-html = "=0.3.0-beta.8"
+blitz-paint = { version = "=0.3.0-beta.8", default-features = false, features = ["svg"] }
+blitz-traits = "=0.3.0-beta.8"
+anyrender = "0.16"
+anyrender_vello_cpu = "0.20"
+parley = "0.14"
+# Fallback font compiled into the binary: headless servers often have no fonts at all.
+dejavu = "2.37"
+
+# Networking
+# TLS is rustls + ring with bundled root certificates, so HTTPS works on a bare
+# server with no OpenSSL and no ca-certificates package. System roots are added
+# on top when present (corporate or local development CAs).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "gzip", "brotli", "deflate", "cookies", "charset", "form"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+rustls-native-certs = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+data-url = "0.3"
+url = "2"
+http = "1"
+bytes = "1"
+
+# Input types shared with Blitz
+keyboard-types = "0.8"
+smol_str = "0.3"
+atomic_refcell = "0.1"
+
+# Terminal + encoders
+libc = "0.2"
+flate2 = "1"
+base64 = "0.22"
+png = "0.18"
+
+# Load libfontconfig at runtime instead of linking it: the binary still starts
+# (and uses the bundled font) on machines without fontconfig.
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = { version = "0.14", features = ["fontconfig-dlopen"] }
+
+[dev-dependencies]
+vt100 = "0.18"

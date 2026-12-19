@@ -1,0 +1,662 @@
+//! The browser itself: event loop, layout, history, and frame pacing.
+
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+
+use crate::engine::lite::Lite;
+use crate::engine::{Engine, EngineMsg, Handled, Pointer};
+use crate::paint::blocks::BlockPainter;
+use crate::paint::iterm::ItermPainter;
+use crate::paint::kitty::KittyPainter;
+use crate::paint::{Area, Frame, Painter};
+use crate::term::caps::{self, Caps};
+use crate::term::input::{Button, Event, Key, Mods, MouseKind, Parser};
+use crate::term::tty::{self, Signal, WinSize};
+use crate::ui::navbar::{self, NavAction, NavBar};
+use crate::url_input;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PainterChoice {
+    Auto,
+    Blocks,
+    Kitty,
+    Iterm,
+}
+
+pub struct Options {
+    pub url: Option<String>,
+    pub painter: PainterChoice,
+    pub fps: u32,
+    pub zoom: f32,
+}
+
+enum Msg {
+    Input(Event),
+    InputClosed,
+    Signal(Signal),
+    Engine(EngineMsg),
+}
+
+/// CSS pixels per terminal column at zoom 1: an 80-column terminal lays pages
+/// out 640px wide, a 200-column one 1600px wide.
+const CSS_PX_PER_COL: f32 = 8.0;
+const LINE_PX: f64 = 48.0;
+const WHEEL_LINES: f64 = 3.0;
+const HINT: &str = "^L address  ^R reload  Alt+←/→ history  ^Q quit";
+
+const START_PAGE: &str = "<!doctype html><html><head><title>KISS Terminal</title><style>\
+body{font:16px system-ui,sans-serif;margin:56px auto;max-width:640px;color:#222;background:#fff}\
+h1{font-size:30px;margin:0 0 6px}p{color:#555;line-height:1.5}kbd{background:#eee;border-radius:4px;padding:1px 6px;font:14px monospace}\
+td{padding:4px 18px 4px 0;color:#444}</style></head><body><h1>KISS Terminal</h1>\
+<p>Type an address or a search and press Enter.</p><table>\
+<tr><td><kbd>Ctrl</kbd> <kbd>L</kbd></td><td>edit the address</td></tr>\
+<tr><td><kbd>Ctrl</kbd> <kbd>R</kbd></td><td>reload</td></tr>\
+<tr><td><kbd>Alt</kbd> <kbd>&larr;</kbd> / <kbd>&rarr;</kbd></td><td>back / forward</td></tr>\
+<tr><td><kbd>Alt</kbd> <kbd>+</kbd> / <kbd>-</kbd></td><td>zoom</td></tr>\
+<tr><td><kbd>Tab</kbd></td><td>next link or field</td></tr>\
+<tr><td><kbd>Ctrl</kbd> <kbd>Q</kbd></td><td>quit</td></tr></table></body></html>";
+
+struct HistoryEntry {
+    url: String,
+    scroll: f64,
+}
+
+enum Pending {
+    /// A fresh navigation: pushes a history entry.
+    New,
+    /// Moving to an existing history entry.
+    Jump(usize),
+    Reload,
+}
+
+struct App {
+    opts: Options,
+    caps: Caps,
+    painter: Box<dyn Painter>,
+    engine: Box<dyn Engine>,
+    nav: NavBar,
+    size: WinSize,
+    area: Area,
+    frame: Vec<u8>,
+    frame_size: (u32, u32),
+    scale: f32,
+    history: Vec<HistoryEntry>,
+    index: usize,
+    pending: Pending,
+    title: String,
+    error: Option<String>,
+    status: String,
+    dirty_page: bool,
+    dirty_chrome: bool,
+    quit: bool,
+    out: Vec<u8>,
+}
+
+fn pick_painter(choice: PainterChoice, caps: &Caps) -> PainterChoice {
+    match choice {
+        PainterChoice::Auto if caps.kitty && caps.cell.is_some() => PainterChoice::Kitty,
+        PainterChoice::Auto if caps.iterm && caps.cell.is_some() => PainterChoice::Iterm,
+        PainterChoice::Auto => PainterChoice::Blocks,
+        other => other,
+    }
+}
+
+fn make_painter(choice: PainterChoice, cell: (u16, u16)) -> Box<dyn Painter> {
+    match choice {
+        PainterChoice::Kitty => Box::new(KittyPainter::new(cell)),
+        PainterChoice::Iterm => Box::new(ItermPainter::new(cell)),
+        _ => Box::new(BlockPainter::new()),
+    }
+}
+
+/// Pixel size of one cell: prefer what the kernel reports now (it follows font
+/// zoom), then the terminal's answer at startup, then a common default.
+fn cell_size(size: WinSize, caps: &Caps) -> (u16, u16) {
+    if size.xpx > 0 && size.ypx > 0 && size.cols > 0 && size.rows > 0 {
+        let cell = (size.xpx / size.cols, size.ypx / size.rows);
+        if cell.0 >= 2 && cell.1 >= 4 {
+            return cell;
+        }
+    }
+    caps.cell.unwrap_or((8, 16))
+}
+
+impl App {
+    fn layout(&mut self) {
+        self.size = tty::size();
+        let choice = pick_painter(self.opts.painter, &self.caps);
+        self.painter = make_painter(choice, cell_size(self.size, &self.caps));
+        // Row 0 is the nav bar, the last row is the status line.
+        self.area = Area { col: 0, row: 1, cols: self.size.cols, rows: self.size.rows.saturating_sub(2) };
+        let (w, h) = if self.area.rows == 0 || self.area.cols == 0 { (0, 0) } else { self.painter.frame_size(self.area) };
+        self.frame_size = (w, h);
+        self.frame.clear();
+        self.frame.resize((w * h * 4) as usize, 255);
+        self.scale = if self.area.cols == 0 {
+            1.0
+        } else {
+            (w as f32 / self.area.cols as f32) / CSS_PX_PER_COL * self.opts.zoom
+        };
+        self.engine.resize(w, h, self.scale);
+        self.dirty_page = true;
+        self.dirty_chrome = true;
+    }
+
+    /// Frame pixel position of the centre of a cell in the page area.
+    fn cell_to_px(&self, col: u16, row: u16) -> (f32, f32) {
+        let cw = self.frame_size.0 as f32 / self.area.cols.max(1) as f32;
+        let ch = self.frame_size.1 as f32 / self.area.rows.max(1) as f32;
+        ((col as f32 + 0.5) * cw, (row.saturating_sub(self.area.row) as f32 + 0.5) * ch)
+    }
+
+    fn save_scroll(&mut self) {
+        let scroll = self.engine.scroll_y();
+        if let Some(entry) = self.history.get_mut(self.index) {
+            entry.scroll = scroll;
+        }
+    }
+
+    fn go(&mut self, input: &str) {
+        match url_input::resolve(input) {
+            Ok(url) => {
+                self.save_scroll();
+                self.pending = Pending::New;
+                self.error = None;
+                self.nav.url = url.to_string();
+                self.engine.navigate(url);
+            }
+            Err(e) => self.error = Some(e),
+        }
+        self.dirty_chrome = true;
+    }
+
+    fn jump(&mut self, target: usize) {
+        let Some(target_url) = self.history.get(target).map(|e| e.url.clone()) else { return };
+        let Ok(url) = url::Url::parse(&target_url) else { return };
+        self.save_scroll();
+        self.pending = Pending::Jump(target);
+        self.error = None;
+        self.nav.url = display_url(&target_url);
+        self.engine.navigate(url);
+        self.dirty_chrome = true;
+    }
+
+    fn back(&mut self) {
+        if self.index > 0 {
+            self.jump(self.index - 1);
+        }
+    }
+
+    fn forward(&mut self) {
+        if self.index + 1 < self.history.len() {
+            self.jump(self.index + 1);
+        }
+    }
+
+    fn reload(&mut self) {
+        if let Some(Ok(url)) = self.history.get(self.index).map(|e| url::Url::parse(&e.url)) {
+            self.save_scroll();
+            self.pending = Pending::Reload;
+            self.error = None;
+            self.engine.navigate(url);
+            self.dirty_chrome = true;
+        }
+    }
+
+    fn zoom(&mut self, factor: f32) {
+        self.opts.zoom = if factor == 0.0 { 1.0 } else { (self.opts.zoom * factor).clamp(0.25, 5.0) };
+        self.layout();
+    }
+
+    fn on_engine(&mut self, msg: EngineMsg) {
+        match self.engine.handle(msg) {
+            Handled::None => {}
+            Handled::PageShown(url) => {
+                match std::mem::replace(&mut self.pending, Pending::New) {
+                    Pending::New => {
+                        self.history.truncate(if self.history.is_empty() { 0 } else { self.index + 1 });
+                        self.history.push(HistoryEntry { url: url.clone(), scroll: 0.0 });
+                        self.index = self.history.len() - 1;
+                    }
+                    Pending::Jump(target) => {
+                        self.index = target.min(self.history.len().saturating_sub(1));
+                        let scroll = self.history[self.index].scroll;
+                        self.engine.scroll_to(scroll);
+                    }
+                    Pending::Reload => {
+                        let scroll = self.history.get(self.index).map(|e| e.scroll).unwrap_or(0.0);
+                        self.engine.scroll_to(scroll);
+                    }
+                }
+                self.nav.url = display_url(&url);
+                self.title = self.engine.title().unwrap_or_default();
+                self.error = None;
+                self.dirty_chrome = true;
+            }
+            Handled::PageFailed(error) => {
+                self.pending = Pending::New;
+                self.error = Some(error);
+                self.dirty_chrome = true;
+            }
+            Handled::WantsNavigate(options) => {
+                // A link to an anchor in the page we are already showing: just scroll.
+                let same_page = url::Url::parse(self.engine.url()).ok().is_some_and(|current| {
+                    let (mut a, mut b) = (current, options.url.clone());
+                    a.set_fragment(None);
+                    b.set_fragment(None);
+                    a == b
+                });
+                let is_get = options.method == http::Method::GET;
+                if same_page && is_get && options.url.fragment().is_some() {
+                    self.engine.scroll_to_fragment(options.url.fragment().unwrap_or(""));
+                } else {
+                    self.save_scroll();
+                    self.pending = Pending::New;
+                    self.error = None;
+                    self.nav.url = options.url.to_string();
+                    self.engine.follow(options);
+                    self.dirty_chrome = true;
+                }
+            }
+        }
+        self.dirty_page = true;
+    }
+
+    fn on_nav_action(&mut self, action: NavAction) {
+        match action {
+            NavAction::Back => self.back(),
+            NavAction::Forward => self.forward(),
+            NavAction::Reload => self.reload(),
+            NavAction::Go(text) => self.go(&text),
+            NavAction::Redraw => {}
+        }
+        self.dirty_chrome = true;
+    }
+
+    fn on_key(&mut self, key: Key, mods: Mods) {
+        // Browser shortcuts win over the page.
+        match (key, mods.ctrl, mods.alt) {
+            (Key::Char('q' | 'c'), true, _) => return self.quit = true,
+            (Key::Char('l'), true, _) | (Key::F(6), _, _) => {
+                self.nav.start_edit();
+                return self.dirty_chrome = true;
+            }
+            (Key::Char('r'), true, _) | (Key::F(5), _, _) => return self.reload(),
+            (Key::Left, _, true) | (Key::Char('b'), false, true) => return self.back(),
+            (Key::Right, _, true) | (Key::Char('f'), false, true) => return self.forward(),
+            (Key::Char('=' | '+'), false, true) => return self.zoom(1.1),
+            (Key::Char('-'), false, true) => return self.zoom(1.0 / 1.1),
+            (Key::Char('0'), false, true) => return self.zoom(0.0),
+            _ => {}
+        }
+
+        if self.nav.editing() {
+            let action = self.nav.key(key, mods);
+            return self.on_nav_action(action);
+        }
+
+        let page = self.engine.page_height();
+        if !self.engine.text_input_focused() {
+            match key {
+                Key::Up => return self.scroll(-LINE_PX),
+                Key::Down => return self.scroll(LINE_PX),
+                Key::PageUp => return self.scroll(-(page - LINE_PX)),
+                Key::PageDown => return self.scroll(page - LINE_PX),
+                Key::Char(' ') if !mods.ctrl => return self.scroll(if mods.shift { -(page - LINE_PX) } else { page - LINE_PX }),
+                Key::Home => return self.scroll(-1e9),
+                Key::End => return self.scroll(1e9),
+                Key::Tab => {
+                    self.engine.focus_next(false);
+                    return self.dirty_page = true;
+                }
+                Key::BackTab => {
+                    self.engine.focus_next(true);
+                    return self.dirty_page = true;
+                }
+                _ => {}
+            }
+        }
+        self.engine.key(key, mods);
+        self.dirty_page = true;
+    }
+
+    fn scroll(&mut self, dy: f64) {
+        self.engine.scroll_by(0.0, dy);
+        self.dirty_page = true;
+    }
+
+    fn on_mouse(&mut self, kind: MouseKind, col: u16, row: u16, mods: Mods) {
+        let in_page = row >= self.area.row && row < self.area.row + self.area.rows;
+        if row == 0 {
+            if kind == MouseKind::Down(Button::Left) {
+                let action = self.nav.click(col);
+                self.on_nav_action(action);
+            }
+            return;
+        }
+        if !in_page {
+            return;
+        }
+        let (x, y) = self.cell_to_px(col, row);
+        match kind {
+            MouseKind::Move | MouseKind::Drag(_) => {
+                self.engine.pointer(Pointer::Move, x, y, mods);
+            }
+            MouseKind::Down(button) => {
+                if self.nav.editing() {
+                    self.nav.cancel_edit();
+                    self.dirty_chrome = true;
+                }
+                self.engine.pointer(Pointer::Move, x, y, mods);
+                self.engine.pointer(Pointer::Down(button), x, y, mods);
+            }
+            MouseKind::Up(button) => self.engine.pointer(Pointer::Up(button), x, y, mods),
+            MouseKind::ScrollUp => self.engine.wheel(0.0, WHEEL_LINES, x, y),
+            MouseKind::ScrollDown => self.engine.wheel(0.0, -WHEEL_LINES, x, y),
+            MouseKind::ScrollLeft => self.engine.wheel(WHEEL_LINES, 0.0, x, y),
+            MouseKind::ScrollRight => self.engine.wheel(-WHEEL_LINES, 0.0, x, y),
+        }
+        self.dirty_page = true;
+    }
+
+    fn on_input(&mut self, event: Event) {
+        match event {
+            Event::Key(key, mods) => self.on_key(key, mods),
+            Event::Mouse { kind, col, row, mods } => self.on_mouse(kind, col, row, mods),
+            Event::Paste(text) => {
+                if self.nav.editing() {
+                    self.nav.paste(&text);
+                    self.dirty_chrome = true;
+                } else {
+                    self.engine.paste(text);
+                    self.dirty_page = true;
+                }
+            }
+            Event::Reply(_) => {}
+        }
+    }
+
+    fn status_text(&self) -> String {
+        if let Some(error) = &self.error {
+            return format!("⚠ {error}");
+        }
+        if let Some(link) = self.engine.hovered_link() {
+            return link;
+        }
+        if self.engine.loading() {
+            return "Loading…".into();
+        }
+        self.title.clone()
+    }
+
+    fn present(&mut self) {
+        if self.size.rows < 3 || self.size.cols < 10 {
+            return;
+        }
+        self.out.clear();
+        self.out.extend_from_slice(b"\x1b[?2026h");
+        let base = self.out.len();
+
+        if self.dirty_page && self.frame_size.0 > 0 && self.frame_size.1 > 0 {
+            self.engine.tick();
+            self.engine.paint(&mut self.frame);
+            let frame = Frame { rgba: &self.frame, w: self.frame_size.0 as usize, h: self.frame_size.1 as usize };
+            self.painter.paint(&frame, self.area, &mut self.out);
+        }
+        let page_wrote = self.out.len() > base;
+
+        let status = self.status_text();
+        let loading = self.engine.loading();
+        if status != self.status || loading != self.nav.loading {
+            self.status = status;
+            self.dirty_chrome = true;
+        }
+        if self.dirty_chrome || (page_wrote && self.nav.editing()) {
+            self.nav.loading = loading;
+            self.nav.can_back = self.index > 0;
+            self.nav.can_forward = self.index + 1 < self.history.len();
+            let cursor = self.nav.render(self.size.cols, &mut self.out);
+            navbar::render_status(self.size.rows - 1, self.size.cols, &self.status, HINT, &mut self.out);
+            navbar::place_cursor(cursor.map(|col| (0, col)), &mut self.out);
+        }
+
+        self.dirty_page = false;
+        self.dirty_chrome = false;
+        if self.out.len() > base {
+            self.out.extend_from_slice(b"\x1b[?2026l");
+            tty::write_all(&self.out);
+        }
+    }
+}
+
+/// What the address field shows for a URL (internal pages show nothing).
+fn display_url(url: &str) -> String {
+    if url.starts_with("data:") { String::new() } else { url.to_string() }
+}
+
+fn spawn_input_thread(tx: mpsc::Sender<Msg>) {
+    std::thread::Builder::new()
+        .name("kiss-input".into())
+        .spawn(move || {
+            let mut parser = Parser::new();
+            let mut buf = [0u8; 4096];
+            let mut events = Vec::new();
+            loop {
+                // A lone ESC may be the Escape key or the start of a sequence:
+                // wait briefly for the rest before deciding.
+                let timeout = if parser.pending() { 30 } else { -1 };
+                match tty::read_input(&mut buf, timeout) {
+                    Ok(0) => parser.flush(&mut events),
+                    Ok(n) => parser.feed(&buf[..n], &mut events),
+                    Err(_) => {
+                        let _ = tx.send(Msg::InputClosed);
+                        return;
+                    }
+                }
+                for event in events.drain(..) {
+                    if tx.send(Msg::Input(event)).is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+        .expect("failed to start input thread");
+}
+
+pub fn run(opts: Options) -> Result<(), String> {
+    if !tty::is_tty() {
+        return Err("kiss needs an interactive terminal (stdin and stdout must be a tty)".into());
+    }
+    tty::enter_raw().map_err(|e| format!("cannot set up the terminal: {e}"))?;
+    let (caps, early_input) = caps::detect();
+    let choice = pick_painter(opts.painter, &caps);
+    tty::enter_screen(choice == PainterChoice::Kitty);
+
+    let (tx, rx) = mpsc::channel::<Msg>();
+    spawn_input_thread(tx.clone());
+    let signal_tx = tx.clone();
+    tty::signals(move |signal| {
+        let _ = signal_tx.send(Msg::Signal(signal));
+    });
+    let engine_tx = tx.clone();
+    let send: Arc<dyn Fn(EngineMsg) + Send + Sync> = Arc::new(move |msg| {
+        let _ = engine_tx.send(Msg::Engine(msg));
+    });
+
+    let frame_interval = Duration::from_millis(1000 / opts.fps.clamp(1, 120) as u64);
+    let start = opts.url.clone();
+    let mut app = App {
+        opts,
+        caps,
+        painter: Box::new(BlockPainter::new()),
+        engine: Box::new(Lite::new(send, 1, 1, 1.0)),
+        nav: NavBar::default(),
+        size: tty::size(),
+        area: Area { col: 0, row: 1, cols: 0, rows: 0 },
+        frame: Vec::new(),
+        frame_size: (0, 0),
+        scale: 1.0,
+        history: Vec::new(),
+        index: 0,
+        pending: Pending::New,
+        title: String::new(),
+        error: None,
+        status: String::new(),
+        dirty_page: true,
+        dirty_chrome: true,
+        quit: false,
+        out: Vec::with_capacity(1 << 16),
+    };
+    app.layout();
+
+    match start {
+        Some(url) => app.go(&url),
+        None => {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(START_PAGE);
+            app.go(&format!("data:text/html;base64,{encoded}"));
+            app.nav.url.clear();
+            app.nav.start_edit();
+        }
+    }
+    for event in early_input {
+        app.on_input(event);
+    }
+
+    let mut next_frame = Instant::now();
+    while !app.quit {
+        let dirty = app.dirty_page || app.dirty_chrome;
+        let first = if dirty {
+            match rx.recv_timeout(next_frame.saturating_duration_since(Instant::now())) {
+                Ok(msg) => Some(msg),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            // Nothing to draw: sleep until something happens (0% CPU when idle).
+            match rx.recv() {
+                Ok(msg) => Some(msg),
+                Err(_) => break,
+            }
+        };
+
+        // Handle everything that is queued, keeping only the latest pointer move.
+        let mut last_move: Option<Event> = None;
+        let mut next = first;
+        while let Some(msg) = next {
+            match msg {
+                Msg::Input(event @ Event::Mouse { kind: MouseKind::Move | MouseKind::Drag(_), .. }) => {
+                    last_move = Some(event);
+                }
+                Msg::Input(event) => {
+                    if let Some(pending_move) = last_move.take() {
+                        app.on_input(pending_move);
+                    }
+                    app.on_input(event);
+                }
+                Msg::InputClosed => app.quit = true,
+                Msg::Signal(Signal::Terminate) => app.quit = true,
+                Msg::Signal(Signal::Resize) => {
+                    app.layout();
+                    tty::write_all(b"\x1b[0m\x1b[2J");
+                }
+                Msg::Engine(msg) => app.on_engine(msg),
+            }
+            next = rx.try_recv().ok();
+        }
+        if let Some(pending_move) = last_move {
+            app.on_input(pending_move);
+        }
+
+        if (app.dirty_page || app.dirty_chrome) && Instant::now() >= next_frame {
+            app.present();
+            next_frame = Instant::now() + frame_interval;
+            if app.engine.is_animating() {
+                app.dirty_page = true;
+            }
+        }
+    }
+
+    tty::restore();
+    Ok(())
+}
+
+/// Headless self-test and benchmark: load a page without a terminal, render it
+/// at `width` x `height`, and report timings. Used by CI to prove a binary
+/// works on a given distro, and to track startup cost.
+pub fn selftest(input: &str, width: u32, height: u32, png: Option<&str>) -> Result<(), String> {
+    let t0 = Instant::now();
+    let url = url_input::resolve(input)?;
+    let (tx, rx) = mpsc::channel::<EngineMsg>();
+    let send: Arc<dyn Fn(EngineMsg) + Send + Sync> = Arc::new(move |msg| {
+        let _ = tx.send(msg);
+    });
+    let mut engine = Lite::new(send, width, height, 1.0);
+    let t_engine = t0.elapsed();
+    engine.navigate(url);
+
+    let mut frame = vec![0u8; (width * height * 4) as usize];
+    let mut first_frame = None;
+    let mut failure = None;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut paint_time = Duration::ZERO;
+    loop {
+        // After the first frame, stop once the network has been quiet for a moment.
+        let wait = if first_frame.is_some() { Duration::from_millis(400) } else { Duration::from_secs(20) };
+        let msg = match rx.recv_timeout(wait) {
+            Ok(msg) => msg,
+            Err(_) => break,
+        };
+        match engine.handle(msg) {
+            Handled::PageFailed(error) => failure = Some(error),
+            Handled::WantsNavigate(options) => engine.follow(options),
+            _ => {}
+        }
+        if engine.loading() {
+            continue;
+        }
+        engine.tick();
+        let p0 = Instant::now();
+        engine.paint(&mut frame);
+        paint_time = p0.elapsed();
+        first_frame.get_or_insert(t0.elapsed());
+        if Instant::now() > deadline {
+            break;
+        }
+    }
+    let total = t0.elapsed();
+
+    let ink = frame.chunks_exact(4).filter(|p| p[3] > 0 && (p[0] < 235 || p[1] < 235 || p[2] < 235)).count();
+    let ink_pct = ink as f64 * 100.0 / (width * height) as f64;
+    if let Some(path) = png {
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        for px in frame.chunks_exact(4) {
+            rgb.extend_from_slice(&crate::paint::over_white(px));
+        }
+        let file = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?);
+        let mut enc = png::Encoder::new(file, width, height);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().and_then(|mut w| w.write_image_data(&rgb)).map_err(|e| format!("{path}: {e}"))?;
+    }
+
+    println!("url          {}", engine.url());
+    println!("title        {}", engine.title().unwrap_or_default());
+    println!("engine_init  {:.1} ms", t_engine.as_secs_f64() * 1000.0);
+    println!("first_frame  {:.1} ms", first_frame.unwrap_or(total).as_secs_f64() * 1000.0);
+    println!("settled      {:.1} ms", total.as_secs_f64() * 1000.0);
+    println!("paint        {:.2} ms ({width}x{height})", paint_time.as_secs_f64() * 1000.0);
+    println!("ink          {ink_pct:.2} %");
+    if let Some(error) = failure {
+        return Err(format!("page failed to load: {error}"));
+    }
+    if first_frame.is_none() {
+        return Err("no frame was rendered".into());
+    }
+    if ink == 0 {
+        return Err("the rendered frame is blank (no text or images were drawn)".into());
+    }
+    Ok(())
+}

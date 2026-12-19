@@ -14,7 +14,7 @@ static KITTY_IMAGES: AtomicBool = AtomicBool::new(false);
 /// Alt screen, hidden cursor, mouse (any-motion + SGR coordinates), bracketed paste.
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[2J";
 const LEAVE: &[u8] = b"\x1b[?2026l\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1003l\x1b[?25h\x1b[?1049l";
-const KITTY_DELETE_ALL: &[u8] = b"\x1b_Ga=d,d=A,q=2\x1b\\";
+pub const KITTY_DELETE_ALL: &[u8] = b"\x1b_Ga=d,d=A,q=2\x1b\\";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WinSize {
@@ -159,6 +159,10 @@ pub fn signals(mut handler: impl FnMut(Signal) + Send + 'static) {
         return;
     }
     unsafe {
+        // Not inherited by programs we start (the shell tab).
+        for fd in fds {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
         SIGNAL_PIPE_WRITE = fds[1];
         for sig in [libc::SIGWINCH, libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
             libc::signal(sig, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);

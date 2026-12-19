@@ -1,6 +1,6 @@
 [package]
 name = "kiss"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "KISS Terminal: a fast, lightweight web browser that renders inside your terminal"
 
@@ -47,12 +47,10 @@ png = "0.18"
 kurbo = "0.13"
 peniko = "0.6"
 skrifa = "0.50"
+vt100 = "0.18"
 unicode-width = "0.2"
 
 # Load libfontconfig at runtime instead of linking it: the binary still starts
 # (and uses the bundled font) on machines without fontconfig.
 [target.'cfg(target_os = "linux")'.dependencies]
 fontique = { version = "0.14", features = ["fontconfig-dlopen"] }
-
-[dev-dependencies]
-vt100 = "0.18"

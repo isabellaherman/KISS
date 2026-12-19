@@ -3,7 +3,8 @@
 send scripted input, and save everything it wrote.
 
 usage: ptyrun.py OUT.bin ROWS COLS [--kitty CELLW CELLH] [--keys 'spec'] [--wait S] -- kiss args...
-keys spec: comma separated; 'wait:1.5', 'pgdn', 'pgup', 'down', 'click:COL:ROW', 'text:abc', 'enter', 'ctrl-l', 'resize:ROWS:COLS'
+keys spec: comma separated; 'wait:1.5', 'pgdn', 'pgup', 'down', 'click:COL:ROW', 'text:abc', 'enter', 'ctrl-l',
+'ctrl-bslash', 'resize:ROWS:COLS', 'snap:FILE' (save what was captured so far)
 """
 import fcntl, os, pty, select, struct, sys, termios, time
 
@@ -62,7 +63,7 @@ def main():
                 os.write(fd, reply)
 
     KEYS = {"pgdn": b"\x1b[6~", "pgup": b"\x1b[5~", "down": b"\x1b[B", "up": b"\x1b[A", "enter": b"\r",
-            "ctrl-l": b"\x0c", "ctrl-r": b"\x12", "tab": b"\t", "esc": b"\x1b", "end": b"\x1b[F", "home": b"\x1b[H",
+            "ctrl-l": b"\x0c", "ctrl-bslash": b"\x1c", "ctrl-q": b"\x11", "ctrl-d": b"\x04", "ctrl-r": b"\x12", "tab": b"\t", "esc": b"\x1b", "end": b"\x1b[F", "home": b"\x1b[H",
             "alt-left": b"\x1b[1;3D", "alt-right": b"\x1b[1;3C", "wheel-down": b"\x1b[<65;10;10M", "wheel-up": b"\x1b[<64;10;10M"}
     alive = pump(wait)
     for key in keys:
@@ -83,6 +84,8 @@ def main():
             rows, cols = int(r), int(c)
             xpx, ypx = (cols * kitty[0], rows * kitty[1]) if kitty else (0, 0)
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, xpx, ypx))
+        elif key.startswith("snap:"):
+            open(key[5:], "wb").write(bytes(captured))
         elif key == "mark":
             captured.extend(b"\x00MARK\x00")
         else:

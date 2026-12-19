@@ -3,6 +3,7 @@
 mod app;
 mod engine;
 mod paint;
+mod shell;
 mod tabs;
 mod term;
 mod ui;
@@ -17,8 +18,10 @@ USAGE
     kiss [OPTIONS] [URL | SEARCH TERMS]
 
 OPTIONS
-    -t, --tab        Open in a new tab of the same terminal session
-                     (same host, same directory), keeping this shell free
+    -t, --tab        Open in a tab, keeping a shell in the same session
+                     (same host, same directory): a tmux or zellij tab
+                     inside those, otherwise kiss's own tabs (Ctrl+\\
+                     switches between the shell and the page)
         --blocks     Draw with block characters (works in every terminal)
         --kitty      Draw real pixels with the kitty graphics protocol
         --iterm      Draw real pixels with iTerm2 inline images
@@ -36,7 +39,7 @@ KEYS
 ";
 
 fn main() {
-    let mut opts = Options { url: None, painter: PainterChoice::Auto, fps: 30, zoom: 1.0 };
+    let mut opts = Options { url: None, painter: PainterChoice::Auto, fps: 30, zoom: 1.0, tabs: false };
     let mut tab = false;
     let mut selftest = false;
     let mut dump = false;
@@ -98,10 +101,16 @@ fn main() {
         }
     }
 
+    // Inside the shell tab of another kiss: that one shows the page.
+    if tabs::send_to_owner(opts.url.as_deref().unwrap_or("")) {
+        return;
+    }
+
     if tab {
         forwarded.extend(opts.url.clone());
         match tabs::open_in_tab(&forwarded) {
             tabs::TabResult::Opened => return,
+            tabs::TabResult::BuiltIn => opts.tabs = true,
             tabs::TabResult::Unavailable(reason) => {
                 eprintln!("kiss: {reason}; opening here instead.");
             }

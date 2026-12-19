@@ -1,6 +1,8 @@
 //! The browser itself: event loop, layout, history, and frame pacing.
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -12,10 +14,13 @@ use crate::paint::blocks::BlockPainter;
 use crate::paint::iterm::ItermPainter;
 use crate::paint::kitty::KittyPainter;
 use crate::paint::{Area, Frame, Painter, TextGrid};
+use crate::shell::{self, Shell};
+use crate::tabs;
 use crate::term::caps::{self, Caps};
 use crate::term::input::{Button, Event, Key, Mods, MouseKind, Parser};
 use crate::term::tty::{self, Signal, WinSize};
 use crate::ui::navbar::{self, NavAction, NavBar};
+use crate::ui::tabbar;
 use crate::url_input;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +36,8 @@ pub struct Options {
     pub painter: PainterChoice,
     pub fps: u32,
     pub zoom: f32,
+    /// Built-in tabs: a shell tab next to the browser (`kiss -t` without a multiplexer).
+    pub tabs: bool,
 }
 
 enum Msg {
@@ -38,6 +45,35 @@ enum Msg {
     InputClosed,
     Signal(Signal),
     Engine(EngineMsg),
+    /// Keyboard input for the shell tab, exactly as the terminal sent it.
+    Raw(Vec<u8>),
+    /// The tab switch key was pressed in the shell tab.
+    LeaveShell,
+    /// The shell tab has output or has exited.
+    Shell,
+    /// A `kiss` run inside the shell tab asks for this URL (empty: just show the browser).
+    Open(String),
+}
+
+/// Ctrl+\: switches between the shell tab and the browser tab.
+const SWITCH_KEY: u8 = 0x1c;
+
+/// Built-in tabs: a shell and the browser sharing one terminal. The last row
+/// of the terminal is the tab bar.
+struct Tabs {
+    shell: Option<Shell>,
+    shell_active: bool,
+    /// Ctrl+Q closes the browser tab while the shell tab is in use; it is
+    /// opened again on demand.
+    browser_open: bool,
+    /// While set, the input thread passes keys to the shell untouched.
+    raw: Arc<AtomicBool>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    socket: Option<PathBuf>,
+    /// The shell's screen changed since it was last drawn.
+    dirty: bool,
+    /// The bar as last drawn (labels, active tab, width).
+    drawn: Option<(Vec<String>, usize, u16)>,
 }
 
 /// CSS pixels per terminal column at zoom 1: an 80-column terminal lays pages
@@ -96,6 +132,7 @@ struct App {
     dirty_chrome: bool,
     quit: bool,
     out: Vec<u8>,
+    tabs: Option<Tabs>,
 }
 
 fn pick_painter(choice: PainterChoice, caps: &Caps) -> PainterChoice {
@@ -132,8 +169,17 @@ impl App {
         self.size = tty::size();
         let choice = pick_painter(self.opts.painter, &self.caps);
         self.painter = make_painter(choice, cell_size(self.size, &self.caps));
-        // Row 0 is the nav bar, the last row is the status line.
-        self.area = Area { col: 0, row: 1, cols: self.size.cols, rows: self.size.rows.saturating_sub(2) };
+        // Row 0 is the nav bar, the last row is the status line; with tabs,
+        // the tab bar takes one more row below it.
+        let chrome_rows = if self.tabs.is_some() { 3 } else { 2 };
+        self.area = Area { col: 0, row: 1, cols: self.size.cols, rows: self.size.rows.saturating_sub(chrome_rows) };
+        if let Some(tabs) = self.tabs.as_mut() {
+            if let Some(shell) = tabs.shell.as_mut() {
+                shell.resize(self.size.rows.saturating_sub(1), self.size.cols);
+            }
+            tabs.dirty = true;
+            tabs.drawn = None;
+        }
         let (w, h) = if self.area.rows == 0 || self.area.cols == 0 { (0, 0) } else { self.painter.frame_size(self.area) };
         self.frame_size = (w, h);
         self.frame.clear();
@@ -147,6 +193,177 @@ impl App {
         self.engine.resize(w, h, self.scale, self.text_cell);
         self.dirty_page = true;
         self.dirty_chrome = true;
+    }
+
+    fn status_row(&self) -> u16 {
+        self.size.rows.saturating_sub(if self.tabs.is_some() { 2 } else { 1 })
+    }
+
+    fn shell_active(&self) -> bool {
+        self.tabs.as_ref().is_some_and(|t| t.shell_active)
+    }
+
+    /// Whether there is something to draw.
+    fn wants_frame(&self) -> bool {
+        match &self.tabs {
+            Some(tabs) if tabs.shell_active => tabs.dirty || tabs.drawn.is_none(),
+            _ => self.dirty_page || self.dirty_chrome,
+        }
+    }
+
+    /// Tab bar labels and the index of the active one.
+    fn tab_labels(&self) -> Option<(Vec<String>, usize)> {
+        let tabs = self.tabs.as_ref()?;
+        let page = if !tabs.browser_open {
+            "browser"
+        } else if self.title.is_empty() {
+            "new tab"
+        } else {
+            &self.title
+        };
+        let labels = vec!["1 shell".to_string(), format!("2 {}", tabbar::fit(page, 32))];
+        Some((labels, if tabs.shell_active { 0 } else { 1 }))
+    }
+
+    fn open_start_page(&mut self) {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(START_PAGE);
+        self.go(&format!("data:text/html;base64,{encoded}"));
+        self.nav.url.clear();
+        self.nav.start_edit();
+    }
+
+    /// Switch to the shell tab, starting the shell if there is none.
+    fn show_shell(&mut self) {
+        let (rows, cols) = (self.size.rows.saturating_sub(1), self.size.cols);
+        let kitty = pick_painter(self.opts.painter, &self.caps) == PainterChoice::Kitty;
+        let Some(tabs) = self.tabs.as_mut() else { return };
+        if tabs.shell.as_ref().is_none_or(|shell| !shell.alive()) {
+            let env: Vec<(String, String)> = tabs
+                .socket
+                .iter()
+                .map(|path| (tabs::SOCKET_ENV.to_string(), path.to_string_lossy().into_owned()))
+                .collect();
+            match Shell::spawn(rows, cols, &env, tabs.wake.clone()) {
+                Ok(shell) => tabs.shell = Some(shell),
+                Err(error) => {
+                    self.error = Some(format!("cannot start a shell: {error}"));
+                    self.dirty_chrome = true;
+                    return;
+                }
+            }
+        }
+        tabs.shell_active = true;
+        tabs.raw.store(true, Ordering::SeqCst);
+        tabs.dirty = true;
+        tabs.drawn = None;
+        if let Some(shell) = tabs.shell.as_mut() {
+            shell.forget();
+        }
+        // Hand the screen over: our images, mouse reporting and paste mode go.
+        let mut out = Vec::new();
+        if kitty {
+            out.extend_from_slice(tty::KITTY_DELETE_ALL);
+        }
+        out.extend_from_slice(b"\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[0m\x1b[2J");
+        tty::write_all(&out);
+    }
+
+    /// Switch to the browser tab. With a URL, go there; otherwise show what
+    /// was there (or the start page if the tab had been closed).
+    fn show_browser(&mut self, url: Option<&str>) {
+        let Some(tabs) = self.tabs.as_mut() else { return };
+        let was_shell = std::mem::replace(&mut tabs.shell_active, false);
+        let reopened = !std::mem::replace(&mut tabs.browser_open, true);
+        tabs.raw.store(false, Ordering::SeqCst);
+        tabs.drawn = None;
+        if was_shell {
+            // Take the screen back: undo the shell's input modes, set ours.
+            let mut out = shell::RESET_INPUT_MODES.to_vec();
+            out.extend_from_slice(b"\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[0m\x1b[2J");
+            tty::write_all(&out);
+            self.layout();
+        }
+        match url.filter(|u| !u.is_empty()) {
+            Some(url) => {
+                self.nav.cancel_edit();
+                self.go(url);
+            }
+            None if reopened => self.open_start_page(),
+            None => {}
+        }
+        self.dirty_chrome = true;
+    }
+
+    /// Ctrl+Q. With a shell tab still running, only the browser tab closes:
+    /// quitting kiss would take the shell and whatever runs in it down too.
+    fn close_tab_or_quit(&mut self) {
+        let shell_alive = self.tabs.as_ref().is_some_and(|t| t.shell.as_ref().is_some_and(|s| s.alive()));
+        if !shell_alive {
+            return self.quit = true;
+        }
+        self.history.clear();
+        self.index = 0;
+        self.title.clear();
+        self.error = None;
+        self.open_start_page(); // lets go of the page that was showing
+        if let Some(tabs) = self.tabs.as_mut() {
+            tabs.browser_open = false;
+        }
+        self.show_shell();
+    }
+
+    /// The shell tab has output for us, or has exited.
+    fn on_shell(&mut self) {
+        let Some(tabs) = self.tabs.as_mut() else { return };
+        let Some(shell) = tabs.shell.as_mut() else { return };
+        if shell.pump() {
+            tabs.dirty = true;
+        }
+        if shell.alive() {
+            return;
+        }
+        tabs.shell = None;
+        tabs.drawn = None;
+        if tabs.shell_active {
+            // The tab is gone: fall back to the browser, or leave with it.
+            if tabs.browser_open {
+                self.show_browser(None);
+            } else {
+                self.quit = true;
+            }
+        }
+    }
+
+    fn present_shell(&mut self) {
+        let (rows, cols) = (self.size.rows, self.size.cols);
+        let Some((labels, active)) = self.tab_labels() else { return };
+        let Some(tabs) = self.tabs.as_mut() else { return };
+        if rows < 3 || cols < 10 {
+            return;
+        }
+        self.out.clear();
+        self.out.extend_from_slice(b"\x1b[?2026h");
+        let base = self.out.len();
+        if tabs.dirty {
+            if let Some(shell) = tabs.shell.as_mut() {
+                shell.render(&mut self.out);
+            }
+        }
+        // The shell's update may have run over the bar's row (a clear screen
+        // does), so the bar follows every update. The cursor and colours are
+        // put back where the shell left them.
+        let bar = (labels, active, cols);
+        if self.out.len() > base || tabs.drawn.as_ref() != Some(&bar) {
+            self.out.extend_from_slice(b"\x1b7");
+            tabbar::render(rows - 1, cols, &bar.0, bar.1, &mut self.out);
+            self.out.extend_from_slice(b"\x1b8");
+            tabs.drawn = Some(bar);
+        }
+        tabs.dirty = false;
+        if self.out.len() > base {
+            self.out.extend_from_slice(b"\x1b[?2026l");
+            tty::write_all(&self.out);
+        }
     }
 
     /// Frame pixel position of the centre of a cell in the page area.
@@ -283,7 +500,8 @@ impl App {
     fn on_key(&mut self, key: Key, mods: Mods) {
         // Browser shortcuts win over the page.
         match (key, mods.ctrl, mods.alt) {
-            (Key::Char('q' | 'c'), true, _) => return self.quit = true,
+            (Key::Char('q' | 'c'), true, _) => return self.close_tab_or_quit(),
+            (Key::Char('\\'), true, _) if self.tabs.is_some() => return self.show_shell(),
             (Key::Char('l'), true, _) | (Key::F(6), _, _) => {
                 self.nav.start_edit();
                 return self.dirty_chrome = true;
@@ -334,6 +552,15 @@ impl App {
 
     fn on_mouse(&mut self, kind: MouseKind, col: u16, row: u16, mods: Mods) {
         let in_page = row >= self.area.row && row < self.area.row + self.area.rows;
+        if self.tabs.is_some() && row + 1 == self.size.rows {
+            if kind == MouseKind::Down(Button::Left) {
+                let labels = self.tab_labels().map(|(labels, _)| labels).unwrap_or_default();
+                if tabbar::hit(&labels, col) == Some(0) {
+                    self.show_shell();
+                }
+            }
+            return;
+        }
         if row == 0 {
             if kind == MouseKind::Down(Button::Left) {
                 let action = self.nav.click(col);
@@ -397,7 +624,10 @@ impl App {
     }
 
     fn present(&mut self) {
-        if self.size.rows < 3 || self.size.cols < 10 {
+        if self.shell_active() {
+            return self.present_shell();
+        }
+        if self.size.rows < 4 || self.size.cols < 10 {
             return;
         }
         self.out.clear();
@@ -424,12 +654,18 @@ impl App {
             self.status = status;
             self.dirty_chrome = true;
         }
-        if self.dirty_chrome || (page_wrote && self.nav.editing()) {
+        let bar = self.tab_labels().map(|(labels, active)| (labels, active, self.size.cols));
+        let bar_changed = bar.is_some() && self.tabs.as_ref().and_then(|t| t.drawn.as_ref()) != bar.as_ref();
+        if self.dirty_chrome || bar_changed || (page_wrote && self.nav.editing()) {
             self.nav.loading = loading;
             self.nav.can_back = self.index > 0;
             self.nav.can_forward = self.index + 1 < self.history.len();
             let cursor = self.nav.render(self.size.cols, &mut self.out);
-            navbar::render_status(self.size.rows - 1, self.size.cols, &self.status, HINT, &mut self.out);
+            navbar::render_status(self.status_row(), self.size.cols, &self.status, HINT, &mut self.out);
+            if let (Some(bar), Some(tabs)) = (bar, self.tabs.as_mut()) {
+                tabbar::render(self.size.rows - 1, self.size.cols, &bar.0, bar.1, &mut self.out);
+                tabs.drawn = Some(bar);
+            }
             navbar::place_cursor(cursor.map(|col| (0, col)), &mut self.out);
         }
 
@@ -447,7 +683,7 @@ fn display_url(url: &str) -> String {
     if url.starts_with("data:") { String::new() } else { url.to_string() }
 }
 
-fn spawn_input_thread(tx: mpsc::Sender<Msg>) {
+fn spawn_input_thread(tx: mpsc::Sender<Msg>, raw: Arc<AtomicBool>) {
     std::thread::Builder::new()
         .name("kiss-input".into())
         .spawn(move || {
@@ -460,7 +696,29 @@ fn spawn_input_thread(tx: mpsc::Sender<Msg>) {
                 let timeout = if parser.pending() { 30 } else { -1 };
                 match tty::read_input(&mut buf, timeout) {
                     Ok(0) => parser.flush(&mut events),
-                    Ok(n) => parser.feed(&buf[..n], &mut events),
+                    Ok(n) => {
+                        let mut bytes = &buf[..n];
+                        if raw.load(Ordering::SeqCst) {
+                            // Shell tab: everything goes to the shell exactly
+                            // as typed, except the key that switches tabs.
+                            let switch = bytes.iter().position(|b| *b == SWITCH_KEY);
+                            let (for_shell, rest) = bytes.split_at(switch.unwrap_or(bytes.len()));
+                            if !for_shell.is_empty() && tx.send(Msg::Raw(for_shell.to_vec())).is_err() {
+                                return;
+                            }
+                            bytes = &[];
+                            if switch.is_some() {
+                                raw.store(false, Ordering::SeqCst);
+                                if tx.send(Msg::LeaveShell).is_err() {
+                                    return;
+                                }
+                                bytes = &rest[1..];
+                            }
+                        }
+                        if !bytes.is_empty() {
+                            parser.feed(bytes, &mut events);
+                        }
+                    }
                     Err(_) => {
                         let _ = tx.send(Msg::InputClosed);
                         return;
@@ -486,7 +744,25 @@ pub fn run(opts: Options) -> Result<(), String> {
     tty::enter_screen(choice == PainterChoice::Kitty);
 
     let (tx, rx) = mpsc::channel::<Msg>();
-    spawn_input_thread(tx.clone());
+    let raw = Arc::new(AtomicBool::new(false));
+    spawn_input_thread(tx.clone(), raw.clone());
+    let tabs = opts.tabs.then(|| {
+        let (wake_tx, open_tx) = (tx.clone(), tx.clone());
+        Tabs {
+            shell: None,
+            shell_active: false,
+            browser_open: true,
+            raw,
+            wake: Arc::new(move || {
+                let _ = wake_tx.send(Msg::Shell);
+            }),
+            socket: tabs::listen(move |url| {
+                let _ = open_tx.send(Msg::Open(url));
+            }),
+            dirty: false,
+            drawn: None,
+        }
+    });
     let signal_tx = tx.clone();
     tty::signals(move |signal| {
         let _ = signal_tx.send(Msg::Signal(signal));
@@ -521,17 +797,13 @@ pub fn run(opts: Options) -> Result<(), String> {
         dirty_chrome: true,
         quit: false,
         out: Vec::with_capacity(1 << 16),
+        tabs,
     };
     app.layout();
 
     match start {
         Some(url) => app.go(&url),
-        None => {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(START_PAGE);
-            app.go(&format!("data:text/html;base64,{encoded}"));
-            app.nav.url.clear();
-            app.nav.start_edit();
-        }
+        None => app.open_start_page(),
     }
     for event in early_input {
         app.on_input(event);
@@ -539,8 +811,7 @@ pub fn run(opts: Options) -> Result<(), String> {
 
     let mut next_frame = Instant::now();
     while !app.quit {
-        let dirty = app.dirty_page || app.dirty_chrome;
-        let first = if dirty {
+        let first = if app.wants_frame() {
             match rx.recv_timeout(next_frame.saturating_duration_since(Instant::now())) {
                 Ok(msg) => Some(msg),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -575,6 +846,14 @@ pub fn run(opts: Options) -> Result<(), String> {
                     tty::write_all(b"\x1b[0m\x1b[2J");
                 }
                 Msg::Engine(msg) => app.on_engine(msg),
+                Msg::Raw(bytes) => {
+                    if let Some(shell) = app.tabs.as_mut().filter(|t| t.shell_active).and_then(|t| t.shell.as_mut()) {
+                        shell.write(&bytes);
+                    }
+                }
+                Msg::LeaveShell => app.show_browser(None),
+                Msg::Shell => app.on_shell(),
+                Msg::Open(url) => app.show_browser(Some(&url)),
             }
             next = rx.try_recv().ok();
         }
@@ -582,7 +861,7 @@ pub fn run(opts: Options) -> Result<(), String> {
             app.on_input(pending_move);
         }
 
-        if (app.dirty_page || app.dirty_chrome) && Instant::now() >= next_frame {
+        if app.wants_frame() && Instant::now() >= next_frame {
             app.present();
             next_frame = Instant::now() + frame_interval;
             if app.engine.is_animating() {
@@ -591,6 +870,13 @@ pub fn run(opts: Options) -> Result<(), String> {
         }
     }
 
+    if let Some(tabs) = app.tabs.take() {
+        // Whatever a program in the shell tab switched on must not outlive us.
+        tty::write_all(shell::RESET_INPUT_MODES);
+        if let Some(path) = &tabs.socket {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     tty::restore();
     Ok(())
 }

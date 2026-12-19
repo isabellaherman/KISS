@@ -1,0 +1,165 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: kiss-linux-x86_64,       os: ubuntu-latest, target: x86_64-unknown-linux-gnu,   zig: x86_64-unknown-linux-gnu.2.17 }
+          - { name: kiss-linux-x86_64-musl,  os: ubuntu-latest, target: x86_64-unknown-linux-musl,  zig: x86_64-unknown-linux-musl }
+          - { name: kiss-linux-aarch64,      os: ubuntu-latest, target: aarch64-unknown-linux-gnu,  zig: aarch64-unknown-linux-gnu.2.17 }
+          - { name: kiss-linux-aarch64-musl, os: ubuntu-latest, target: aarch64-unknown-linux-musl, zig: aarch64-unknown-linux-musl }
+          - { name: kiss-macos-aarch64,      os: macos-latest,  target: aarch64-apple-darwin }
+          - { name: kiss-macos-x86_64,       os: macos-latest,  target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install && rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build (Linux, portable via zig)
+        if: matrix.zig
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet ziglang==0.17.1 cargo-zigbuild==0.25.1
+          export PATH="$RUNNER_TEMP/zig/bin:$PATH"
+          cargo zigbuild --locked --profile dist -p kiss --target ${{ matrix.zig }}
+      - name: Build (macOS)
+        if: ${{ !matrix.zig }}
+        run: cargo build --locked --profile dist -p kiss --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          tar -czf ${{ matrix.name }}.tar.gz -C target/${{ matrix.target }}/dist kiss
+          shasum -a 256 ${{ matrix.name }}.tar.gz > ${{ matrix.name }}.tar.gz.sha256
+          ls -l ${{ matrix.name }}.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            ${{ matrix.name }}.tar.gz
+            ${{ matrix.name }}.tar.gz.sha256
+
+  # Prove the Linux binaries start and render a page on bare distro images:
+  # no fonts, no ca-certificates, no fontconfig installed.
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest,    arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kiss-linux-${{ matrix.arch }}*
+          merge-multiple: true
+      - name: Run on bare images
+        run: |
+          set -eu
+          mkdir gnu musl
+          tar -xzf kiss-linux-${{ matrix.arch }}.tar.gz -C gnu
+          tar -xzf kiss-linux-${{ matrix.arch }}-musl.tar.gz -C musl
+          check() {
+            echo "::group::$1 ($2)"
+            docker run --rm -v "$PWD/$2:/k:ro" "$1" /k/kiss --selftest https://example.com
+            echo "::endgroup::"
+          }
+          check debian:stable-slim gnu
+          check ubuntu:20.04 gnu
+          check ubuntu:24.04 gnu
+          check fedora:latest gnu
+          check archlinux:latest gnu || [ "${{ matrix.arch }}" = aarch64 ]
+          check alpine:latest musl
+          check debian:stable-slim musl
+          check busybox:musl musl
+      - name: glibc 2.17 (CentOS 7)
+        if: matrix.arch == 'x86_64'
+        run: docker run --rm -v "$PWD/gnu:/k:ro" quay.io/centos/centos:7 /k/kiss --selftest https://example.com
+      - name: Installer end to end
+        run: |
+          set -eu
+          # Same script users run, pointed at the freshly built packages.
+          KISS_BASE_URL="file://$PWD" KISS_INSTALL_DIR="$PWD/bin" sh site/install.sh
+          bin/kiss --version
+          docker run --rm -v "$PWD:/src:ro" alpine:latest sh -c '
+            apk add --quiet curl &&
+            KISS_BASE_URL=file:///src KISS_INSTALL_DIR=/tmp/bin sh /src/site/install.sh &&
+            /tmp/bin/kiss --selftest https://example.com'
+
+  release:
+    needs: [test, smoke]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kiss-*
+          merge-multiple: true
+          path: dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            # Pushes to main keep the current version's release up to date.
+            tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' crates/kiss/Cargo.toml | head -1)"
+          fi
+          ls -l dist
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* --target "${GITHUB_SHA}" --title "KISS Terminal ${tag}" --latest \
+              --notes "Install: \`curl -fsSL https://isabellaherman.github.io/KISS/install.sh | sh\`"
+          fi
+
+  pages:
+    needs: release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

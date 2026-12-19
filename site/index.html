@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KISS Terminal</title>
+<meta name="description" content="A fast, lightweight web browser that renders inside your terminal. No Chromium, no Node.">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #0e1014; color: #d7dae0;
+    font: 16px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 72px 24px 96px; }
+  h1 { font-size: 34px; margin: 0 0 4px; color: #fff; letter-spacing: -0.5px; }
+  h2 { font-size: 15px; margin: 44px 0 12px; color: #8b93a1; text-transform: uppercase; letter-spacing: 1.5px; }
+  p { margin: 0 0 14px; }
+  .tag { color: #8b93a1; margin-bottom: 36px; }
+  pre {
+    background: #171a21; border: 1px solid #262b36; border-radius: 8px;
+    padding: 16px 18px; margin: 0 0 14px; overflow-x: auto; color: #e8eaee;
+  }
+  pre .p { color: #5d6675; user-select: none; }
+  code { color: #e8eaee; }
+  table { border-collapse: collapse; width: 100%; }
+  td { padding: 5px 0; vertical-align: top; }
+  td:first-child { white-space: nowrap; padding-right: 28px; color: #e8eaee; }
+  a { color: #7ab7ff; }
+  .muted { color: #8b93a1; }
+  button {
+    float: right; margin: -4px -6px 0 12px; background: #262b36; color: #d7dae0; border: 0;
+    border-radius: 6px; padding: 5px 10px; font: inherit; font-size: 13px; cursor: pointer;
+  }
+  button:hover { background: #323845; }
+</style>
+</head>
+<body>
+<main>
+  <h1>KISS Terminal</h1>
+  <p class="tag">A fast, lightweight web browser that renders inside your terminal.<br>No Chromium. No Node. One small binary.</p>
+
+  <h2>Install</h2>
+  <pre><button id="copy" type="button">copy</button><span class="p">$ </span><span id="cmd">curl -fsSL https://isabellaherman.github.io/KISS/install.sh | sh</span></pre>
+  <p class="muted">Linux (x86_64, aarch64; glibc 2.17+ or musl) and macOS. Installs to <code>~/.local/bin/kiss</code>. No dependencies: TLS roots and a fallback font are built in.</p>
+
+  <h2>Use</h2>
+  <pre><span class="p">$ </span>kiss example.com            <span class="p"># takes over the terminal</span>
+<span class="p">$ </span>kiss localhost:3000         <span class="p"># your dev server, also over SSH</span>
+<span class="p">$ </span>kiss rust terminal browser  <span class="p"># anything else is a search</span>
+<span class="p">$ </span>kiss -t example.com         <span class="p"># new tab, same session (tmux / zellij)</span></pre>
+
+  <h2>Keys</h2>
+  <table>
+    <tr><td>Ctrl+L</td><td>edit the address</td></tr>
+    <tr><td>Ctrl+R</td><td>reload</td></tr>
+    <tr><td>Alt+&larr; / Alt+&rarr;</td><td>back / forward</td></tr>
+    <tr><td>Alt+plus / Alt+minus</td><td>zoom</td></tr>
+    <tr><td>Tab</td><td>next link or field</td></tr>
+    <tr><td>arrows, PgUp/PgDn, wheel</td><td>scroll</td></tr>
+    <tr><td>Ctrl+Q</td><td>quit</td></tr>
+  </table>
+
+  <h2>Good to know</h2>
+  <p>Pages are drawn as real pixels in terminals with the kitty graphics protocol (kitty, Ghostty, iTerm2) and as colour blocks everywhere else. The default engine does not run JavaScript: it is built for reading and for server-rendered pages.</p>
+  <p><a href="https://github.com/isabellaherman/KISS">Source on GitHub</a></p>
+</main>
+<script>
+  document.getElementById('copy').addEventListener('click', function () {
+    var button = this;
+    navigator.clipboard.writeText(document.getElementById('cmd').textContent).then(function () {
+      button.textContent = 'copied';
+      setTimeout(function () { button.textContent = 'copy'; }, 1500);
+    });
+  });
+</script>
+</body>
+</html>

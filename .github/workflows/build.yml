@@ -113,6 +113,34 @@ jobs:
             KISS_BASE_URL=file:///src KISS_INSTALL_DIR=/tmp/bin sh /src/site/install.sh &&
             /tmp/bin/kiss --selftest https://example.com'
 
+      # The same binary as a Debian package: installs for everyone with apt,
+      # and apt takes all of it away again.
+      - name: Debian package
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/kiss/Cargo.toml | head -1)"
+          deb="$(basename "$(sh tools/make_deb.sh gnu/kiss "$version" ${{ matrix.arch }})")"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+          for image in debian:stable-slim ubuntu:22.04 ubuntu:24.04; do
+            echo "::group::$image"
+            docker run --rm -v "$PWD:/src:ro" "$image" sh -euc "
+              apt-get update -qq >/dev/null
+              apt-get install -y -qq /src/$deb >/dev/null
+              test \"\$(command -v kiss)\" = /usr/bin/kiss
+              kiss --version
+              kiss --selftest https://example.com
+              apt-get remove -y -qq kiss >/dev/null
+              if command -v kiss || [ -e /usr/bin/kiss ]; then echo 'kiss is still there'; exit 1; fi
+              echo 'installed, ran and removed cleanly'"
+            echo "::endgroup::"
+          done
+          shasum -a 256 "$deb" > "$deb.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kiss-deb-${{ matrix.arch }}
+          path: kiss_*.deb*
+
   # The full engine (Servo, with JavaScript) that `kiss --full` starts. It is
   # large, slow to build and needs system libraries, so it is a download of
   # its own and a failure here never holds up a release of kiss itself.

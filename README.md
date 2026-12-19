@@ -3,9 +3,38 @@
 A fast, lightweight web browser that renders inside your terminal.
 No Chromium, no Node, one small binary. *Keep it super simple.*
 
+## Install
+
+**Debian, Ubuntu and relatives**, for every user of the machine:
+
+```sh
+curl -fsSLO https://github.com/isabellaherman/KISS/releases/latest/download/kiss_$(dpkg --print-architecture).deb
+sudo apt install ./kiss_$(dpkg --print-architecture).deb
+```
+
+The package is one file, `/usr/bin/kiss`. To update, run the same two lines
+again. To remove it:
+
+```sh
+sudo apt remove kiss
+```
+
+**Any other Linux, and macOS**, for your user only:
+
 ```sh
 curl -fsSL https://isabellaherman.github.io/KISS/install.sh | sh
 ```
+
+This puts `kiss` in `~/.local/bin` (add that directory to your `PATH` if the
+script says it is not there). To remove it:
+
+```sh
+rm -f ~/.local/bin/kiss ~/.local/bin/kiss-engine-servo
+```
+
+`kiss` keeps no configuration, cache or history on disk, so there is nothing
+else to clean up either way. (The optional full engine writes two small font
+files to the temporary directory while it runs.)
 
 Linux (x86_64 and aarch64, glibc 2.17+ or musl) and macOS. The binary has no
 runtime dependencies: TLS root certificates and a fallback font are built in,
@@ -14,6 +43,7 @@ so it works on a bare server over SSH.
 ## Use
 
 ```sh
+kiss                         # the opening animation, then a page to type an address in
 kiss example.com             # takes over the terminal
 kiss localhost:3000          # your dev server (also on the far side of SSH)
 kiss rust terminal browser   # anything that is not an address is a search
@@ -34,7 +64,8 @@ kiss --full app.example.com  # with JavaScript (the optional full engine, see be
 | `Ctrl+\` | with `-t`: switch between the shell tab and the browser tab |
 
 Options: `--blocks`, `--kitty`, `--iterm` force a drawing method (the default
-is detected), `--full`, `--zoom N`, `--fps N`. `kiss --selftest URL` loads a page without
+is detected), `--full`, `--zoom N`, `--fps N`. `kiss --splash` plays the
+opening animation and exits. `kiss --selftest URL` loads a page without
 a terminal and prints timings; `kiss --dump URL` also prints the first screen
 as text, the way block mode shows it.
 
@@ -168,13 +199,14 @@ crates/kiss/src/
   term/     raw mode, input parser, capability detection
   paint/    block, kitty and iTerm2 painters
   engine/   engine interface, Blitz engine, networking
-  ui/       address bar, status line, tab bar
+  ui/       address bar, status line, tab bar, opening animation
   app.rs    event loop, history, tabs, frame pacing
   shell.rs  the shell tab: a shell on a pty
   tabs.rs   kiss -t: multiplexer tabs and the socket to the owning kiss
 crates/kiss-proto/   messages between kiss and the full engine
 engines/servo/       kiss-engine-servo: Servo behind that protocol
-tools/      pty harness used to test the real binary; the cell font generator
+tools/      pty harness used to test the real binary; the cell font generator;
+            the Debian package builder
 site/       GitHub Pages: landing page and install.sh
 spikes/     throwaway experiments that validated the design
 ```

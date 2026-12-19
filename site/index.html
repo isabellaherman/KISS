@@ -41,8 +41,14 @@
   <p class="tag">A fast, lightweight web browser that renders inside your terminal.<br>No Chromium. No Node. One small binary.</p>
 
   <h2>Install</h2>
+  <p>Debian, Ubuntu and relatives, for every user of the machine:</p>
+  <pre><span class="p">$ </span>curl -fsSLO https://github.com/isabellaherman/KISS/releases/latest/download/kiss_$(dpkg --print-architecture).deb
+<span class="p">$ </span>sudo apt install ./kiss_$(dpkg --print-architecture).deb</pre>
+  <p class="muted">One file, <code>/usr/bin/kiss</code>. Remove it with <code>sudo apt remove kiss</code>.</p>
+  <p>Any other Linux, and macOS, for your user only:</p>
   <pre><button id="copy" type="button">copy</button><span class="p">$ </span><span id="cmd">curl -fsSL https://isabellaherman.github.io/KISS/install.sh | sh</span></pre>
-  <p class="muted">Linux (x86_64, aarch64; glibc 2.17+ or musl) and macOS. Installs to <code>~/.local/bin/kiss</code>. No dependencies: TLS roots and a fallback font are built in.</p>
+  <p class="muted">Installs to <code>~/.local/bin/kiss</code>. Remove it with <code>rm ~/.local/bin/kiss</code>.</p>
+  <p class="muted">Linux (x86_64, aarch64; glibc 2.17+ or musl) and macOS. No dependencies: TLS roots and a fallback font are built in. Nothing is kept on disk besides the program.</p>
 
   <h2>Use</h2>
   <pre><span class="p">$ </span>kiss example.com            <span class="p"># takes over the terminal</span>

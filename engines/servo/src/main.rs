@@ -560,7 +560,16 @@ fn main() {
         return;
     }
 
+    let debug = std::env::var_os("KISS_ENGINE_DEBUG").is_some();
+    let started = Instant::now();
+    // Where a helper that never shows a page got to (with KISS_ENGINE_LOG).
+    let step = |what: &str| {
+        if debug {
+            eprintln!("[{:>6.1} ms] {what}", started.elapsed().as_secs_f64() * 1000.0);
+        }
+    };
     fonts::install(&text::FACES);
+    step("fonts registered");
 
     // Our standard input is one end of a socket pair. Take it over, and point
     // fd 0 at nothing so that no library reads our protocol by accident.
@@ -611,7 +620,9 @@ fn main() {
         }
     };
     let _ = context.make_current();
+    step("software OpenGL context ready");
     let servo = ServoBuilder::default().event_loop_waker(Box::new(Waker(tx))).build();
+    step("Servo started");
     delegate.send(FromEngine::Hello {
         version: kiss_proto::VERSION,
         engine: format!("servo {}", env!("CARGO_PKG_VERSION")),

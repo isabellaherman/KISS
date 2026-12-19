@@ -161,9 +161,9 @@ jobs:
       # A page with a script, in pixels and as terminal text, with no display.
       - name: Run a page with JavaScript
         run: |
-          set -eu
+          set -euo pipefail
           export KISS_ENGINE_SERVO="$PWD/engines/servo/target/release/kiss-engine-servo"
-          export KISS_ENGINE_LOG="$PWD/engine.log"
+          export KISS_ENGINE_LOG="$PWD/engine.log" KISS_ENGINE_DEBUG=1
           cat > page.html <<'HTML'
           <!doctype html><title>before</title><body><p id="p">no script</p>
           <script>document.getElementById('p').textContent = 'Seven times six is ' + 7 * 6; document.title = 'script ran';</script>
@@ -187,12 +187,15 @@ jobs:
       - name: Run on bare images (Linux)
         if: runner.os == 'Linux'
         run: |
-          set -eu
+          set -euo pipefail
           mkdir pair
           cp target/release/kiss engines/servo/target/release/kiss-engine-servo page.html pair/
           check() {
             echo "::group::$1"
-            docker run --rm -v "$PWD/pair:/k:ro" "$1" sh -c "$2 >/dev/null 2>&1 && /k/kiss --dump --full file:///k/page.html && /k/kiss --selftest --full https://example.com" | tee bare.txt
+            docker run --rm -v "$PWD/pair:/k:ro" -e KISS_ENGINE_LOG=/tmp/engine.log -e KISS_ENGINE_DEBUG=1 "$1" sh -c "
+              ($2) >/tmp/install.log 2>&1 || { cat /tmp/install.log; exit 1; }
+              /k/kiss --dump --full file:///k/page.html && /k/kiss --selftest --full https://example.com && exit 0
+              echo '--- engine log'; tail -n 60 /tmp/engine.log; echo '--- libraries'; ldd /k/kiss-engine-servo; exit 1" | tee bare.txt
             grep -q 'Seven times six is 42' bare.txt
             grep -q '^title  *Example Domain' bare.txt
             echo "::endgroup::"

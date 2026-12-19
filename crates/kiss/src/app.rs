@@ -995,8 +995,17 @@ pub fn selftest(
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut paint_time = Duration::ZERO;
     loop {
-        // After the first frame, stop once the network has been quiet for a moment.
-        let wait = if first_frame.is_some() { Duration::from_millis(400) } else { Duration::from_secs(20) };
+        // After the first frame, stop once the network has been quiet for a
+        // moment. The full engine says the page has loaded before its picture
+        // is ready (the first one can take a second with software OpenGL),
+        // so there the wait is for the picture, and longer.
+        let quiet = Duration::from_millis(if full { 1000 } else { 400 });
+        let drawn = !full || dump.is_some() || frame.chunks_exact(4).any(|p| p[3] != 0);
+        let wait = if first_frame.is_some() && drawn {
+            quiet
+        } else {
+            deadline.saturating_duration_since(Instant::now()).max(quiet)
+        };
         let msg = match rx.recv_timeout(wait) {
             Ok(msg) => msg,
             Err(_) => break,

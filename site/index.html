@@ -57,6 +57,7 @@
     <tr><td>Alt+&larr; / Alt+&rarr;</td><td>back / forward</td></tr>
     <tr><td>Alt+plus / Alt+minus</td><td>zoom</td></tr>
     <tr><td>Tab</td><td>next link or field</td></tr>
+    <tr><td>Alt+J</td><td>JavaScript on / off (needs the full engine)</td></tr>
     <tr><td>arrows, PgUp/PgDn, wheel</td><td>scroll</td></tr>
     <tr><td>Ctrl+Q</td><td>quit</td></tr>
     <tr><td>Ctrl+\</td><td>with -t: switch between shell and page</td></tr>
@@ -64,6 +65,8 @@
 
   <h2>Good to know</h2>
   <p>Pages are drawn as real pixels in terminals with the kitty graphics protocol (kitty, Ghostty, iTerm2) and as colour blocks with real terminal text everywhere else. The default engine does not run JavaScript: it is built for reading and for server-rendered pages.</p>
+  <p>For pages that need JavaScript there is an optional full engine (Servo), a separate 40 MB download that <code>kiss --full</code> or Alt+J starts on demand. On Linux it needs glibc 2.35+, fontconfig and Mesa.</p>
+  <pre>curl -fsSL https://isabellaherman.github.io/KISS/install.sh | sh -s -- --full</pre>
   <p><a href="https://github.com/isabellaherman/KISS">Source on GitHub</a></p>
 </main>
 <script>

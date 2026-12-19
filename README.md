@@ -18,6 +18,7 @@ kiss example.com             # takes over the terminal
 kiss localhost:3000          # your dev server (also on the far side of SSH)
 kiss rust terminal browser   # anything that is not an address is a search
 kiss -t example.com          # open in a tab, keeping a shell in the same session
+kiss --full app.example.com  # with JavaScript (the optional full engine, see below)
 ```
 
 | Key | Action |
@@ -27,12 +28,13 @@ kiss -t example.com          # open in a tab, keeping a shell in the same sessio
 | `Alt+←` / `Alt+→` | back / forward |
 | `Alt+plus` / `Alt+minus` / `Alt+0` | zoom in / out / reset |
 | `Tab` / `Shift+Tab` | next / previous link or field |
+| `Alt+J` | JavaScript on / off: reload the page in the other engine |
 | arrows, `PgUp` / `PgDn`, `Space`, wheel | scroll |
 | `Ctrl+Q` | quit (with `-t`: close the browser tab) |
 | `Ctrl+\` | with `-t`: switch between the shell tab and the browser tab |
 
 Options: `--blocks`, `--kitty`, `--iterm` force a drawing method (the default
-is detected), `--zoom N`, `--fps N`. `kiss --selftest URL` loads a page without
+is detected), `--full`, `--zoom N`, `--fps N`. `kiss --selftest URL` loads a page without
 a terminal and prints timings; `kiss --dump URL` also prints the first screen
 as text, the way block mode shows it.
 
@@ -72,6 +74,43 @@ Measured on an Apple M-series laptop (`kiss --selftest`):
 | Repaint, 1280x800 | 0.3-6 ms |
 | Memory | 36 MB (simple page) to about 100 MB (long Wikipedia article) |
 
+## Full engine: `kiss --full`
+
+For pages that need JavaScript there is a second engine,
+[Servo](https://servo.org) (SpiderMonkey for scripts; still no Chromium). It
+is a separate program, `kiss-engine-servo`, that `kiss` starts only when asked:
+with `--full`, or with `Alt+J` on the page you are looking at. `kiss` itself
+stays as small and as quick as it is without it.
+
+```sh
+curl -fsSL https://isabellaherman.github.io/KISS/install.sh | sh -s -- --full
+```
+
+It is not light, and it is not "any distro":
+
+| | |
+| --- | --- |
+| Download | about 40 MB (98 MB on disk) |
+| First frame | about 0.4 s for a simple page, against 0.3 s with the light engine |
+| Memory | 90-120 MB (Hacker News), 150-180 MB (a Wikipedia article), more while scrolling |
+| Idle | no CPU on a page that is not animating |
+| Linux needs | glibc 2.35+ (Ubuntu 22.04, Debian 12 or newer), fontconfig, and Mesa for software OpenGL: `libfontconfig1 libegl1 libgl1-mesa-dri` on Debian/Ubuntu. No GPU or display is used |
+| Builds | Linux x86_64 and aarch64, macOS on Apple silicon |
+
+(Measured on an Apple M-series laptop.) Servo is younger than the big
+engines: many sites work, some do not, and sites behind a bot check may turn
+it away.
+
+In block mode the page's text is written as terminal characters here too.
+Servo cannot say where each word is, so `kiss` lays the page out with a font
+whose every glyph is one blank cell and asks the page where its text ended
+up. Text drawn by generated content (`::before`, counters) is not seen, a
+page that watches its own elements will notice being measured, and a page
+gets pixel text instead if that font cannot be used.
+
+`KISS_ENGINE_SERVO=/path/to/kiss-engine-servo` points `kiss` at a helper
+elsewhere; `KISS_ENGINE_LOG=FILE` saves what the helper prints.
+
 ## `kiss -t`: tabs in the same session
 
 A new tab in your terminal emulator starts a new local shell: it drops the SSH
@@ -98,9 +137,8 @@ through a pager.
 
 ## Roadmap
 
-1. Optional full engine (Servo, with JavaScript) as a separate helper, on demand.
-2. Scrollback in the shell tab.
-3. Sixel output.
+1. Scrollback in the shell tab.
+2. Sixel output.
 
 ## Build
 
@@ -113,6 +151,16 @@ Portable Linux binaries are cross-compiled with
 [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild); see
 `.github/workflows/build.yml`.
 
+The full engine is a project of its own, so that building `kiss` never
+builds Servo (several hundred crates, many minutes):
+
+```sh
+cd engines/servo && cargo build --release
+KISS_ENGINE_SERVO=engines/servo/target/release/kiss-engine-servo target/release/kiss --full example.com
+```
+
+On Linux it needs the packages listed in the `engine` job of the workflow.
+
 ## Layout
 
 ```
@@ -124,13 +172,16 @@ crates/kiss/src/
   app.rs    event loop, history, tabs, frame pacing
   shell.rs  the shell tab: a shell on a pty
   tabs.rs   kiss -t: multiplexer tabs and the socket to the owning kiss
-tools/      pty harness used to test the real binary
+crates/kiss-proto/   messages between kiss and the full engine
+engines/servo/       kiss-engine-servo: Servo behind that protocol
+tools/      pty harness used to test the real binary; the cell font generator
 site/       GitHub Pages: landing page and install.sh
 spikes/     throwaway experiments that validated the design
 ```
 
 ## Credits
 
-Built on Blitz, Stylo, Taffy, Parley, vello and rustls. The bundled fallback
+Built on Blitz, Stylo, Taffy, Parley, vello and rustls; the full engine is
+Servo. The bundled fallback
 font is DejaVu (Bitstream Vera licence). The terminal rendering approach
 follows [Carbonyl](https://github.com/fathyb/carbonyl).

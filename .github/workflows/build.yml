@@ -113,6 +113,94 @@ jobs:
             KISS_BASE_URL=file:///src KISS_INSTALL_DIR=/tmp/bin sh /src/site/install.sh &&
             /tmp/bin/kiss --selftest https://example.com'
 
+  # The full engine (Servo, with JavaScript) that `kiss --full` starts. It is
+  # large, slow to build and needs system libraries, so it is a download of
+  # its own and a failure here never holds up a release of kiss itself.
+  engine:
+    continue-on-error: true
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest runners, for the oldest glibc: the helper is not static.
+          - { name: kiss-engine-servo-linux-x86_64,  os: ubuntu-22.04 }
+          - { name: kiss-engine-servo-linux-aarch64, os: ubuntu-22.04-arm }
+          - { name: kiss-engine-servo-macos-aarch64, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - name: Build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake curl gperf libclang-dev llvm-dev m4 pkg-config python3 \
+            libdbus-1-dev libegl1-mesa-dev libfontconfig-dev libfreetype6-dev libgl1-mesa-dri \
+            libgles2-mesa-dev libglib2.0-dev libharfbuzz-dev liblzma-dev libudev-dev libunwind-dev \
+            libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+          workspaces: |
+            .
+            engines/servo
+          cache-on-failure: true
+      - name: Build the engine
+        working-directory: engines/servo
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          tar -czf ${{ matrix.name }}.tar.gz -C engines/servo/target/release kiss-engine-servo
+          shasum -a 256 ${{ matrix.name }}.tar.gz > ${{ matrix.name }}.tar.gz.sha256
+          ls -l ${{ matrix.name }}.tar.gz
+          if [ "$RUNNER_OS" = Linux ]; then ldd engines/servo/target/release/kiss-engine-servo; fi
+      - name: Build kiss to drive it
+        run: cargo build --release --locked -p kiss
+      # A page with a script, in pixels and as terminal text, with no display.
+      - name: Run a page with JavaScript
+        run: |
+          set -eu
+          export KISS_ENGINE_SERVO="$PWD/engines/servo/target/release/kiss-engine-servo"
+          export KISS_ENGINE_LOG="$PWD/engine.log"
+          cat > page.html <<'HTML'
+          <!doctype html><title>before</title><body><p id="p">no script</p>
+          <script>document.getElementById('p').textContent = 'Seven times six is ' + 7 * 6; document.title = 'script ran';</script>
+          HTML
+          target/release/kiss --selftest --full "file://$PWD/page.html" | tee pixels.txt
+          grep -q '^title  *script ran' pixels.txt
+          target/release/kiss --dump --full "file://$PWD/page.html" | tee text.txt
+          grep -q 'Seven times six is 42' text.txt
+          target/release/kiss --selftest --full https://example.com | tee net.txt
+          grep -q '^title  *Example Domain' net.txt
+      - name: Engine log
+        if: failure()
+        run: cat engine.log || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            ${{ matrix.name }}.tar.gz
+            ${{ matrix.name }}.tar.gz.sha256
+      # What the installer tells people to install must be enough.
+      - name: Run on bare images (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          mkdir pair
+          cp target/release/kiss engines/servo/target/release/kiss-engine-servo page.html pair/
+          check() {
+            echo "::group::$1"
+            docker run --rm -v "$PWD/pair:/k:ro" "$1" sh -c "$2 >/dev/null 2>&1 && /k/kiss --dump --full file:///k/page.html && /k/kiss --selftest --full https://example.com" | tee bare.txt
+            grep -q 'Seven times six is 42' bare.txt
+            grep -q '^title  *Example Domain' bare.txt
+            echo "::endgroup::"
+          }
+          check ubuntu:22.04 'apt-get update && apt-get install -y --no-install-recommends libfontconfig1 libegl1 libgl1-mesa-dri'
+          check debian:stable-slim 'apt-get update && apt-get install -y --no-install-recommends libfontconfig1 libegl1 libgl1-mesa-dri'
+          check fedora:latest 'dnf install -y fontconfig mesa-libEGL mesa-dri-drivers'
+
   release:
     needs: [test, smoke]
     if: github.event_name != 'pull_request'
@@ -144,6 +232,34 @@ jobs:
             gh release create "$tag" dist/* --target "${GITHUB_SHA}" --title "KISS Terminal ${tag}" --latest \
               --notes "Install: \`curl -fsSL https://isabellaherman.github.io/KISS/install.sh | sh\`"
           fi
+
+  # Adds the full engine to the release once it is built (the first build
+  # takes most of an hour; kiss itself is out long before).
+  engine-release:
+    needs: [release, engine]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: kiss-engine-servo-*
+          merge-multiple: true
+          path: dist
+      - name: Add to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' crates/kiss/Cargo.toml | head -1)"
+          fi
+          ls -l dist || { echo "no engine was built"; exit 0; }
+          gh release upload "$tag" dist/* --clobber
 
   pages:
     needs: release

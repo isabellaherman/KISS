@@ -1,6 +1,8 @@
 [workspace]
-members = ["crates/kiss"]
-exclude = ["spikes"]
+members = ["crates/kiss", "crates/kiss-proto"]
+# The Servo helper has its own lock file and target directory: building it
+# takes minutes and it must never end up in the main binary.
+exclude = ["spikes", "engines"]
 resolver = "3"
 
 [profile.release]

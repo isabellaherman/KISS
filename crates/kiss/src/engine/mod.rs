@@ -1,11 +1,14 @@
 //! Web engines. The light engine (Blitz) runs in-process; the full engine
-//! (Servo) will run as a separate helper process behind the same interface.
+//! (Servo) runs as a separate helper process behind the same interface.
 
 pub mod lite;
 pub mod net;
+pub mod remote;
 pub mod text;
 
-use crate::term::input::{Button, Key, Mods};
+pub use kiss_proto::Pointer;
+
+use crate::term::input::{Key, Mods};
 
 /// Messages an engine sends back to the app from its worker threads.
 pub enum EngineMsg {
@@ -15,13 +18,8 @@ pub enum EngineMsg {
     Page { seq: u64, result: Result<net::Page, String> },
     /// The page asked to navigate (link click, form submission).
     Navigate(Box<blitz_traits::navigation::NavigationOptions>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pointer {
-    Move,
-    Down(Button),
-    Up(Button),
+    /// News from the helper process of the full engine.
+    Remote(kiss_proto::FromEngine),
 }
 
 /// What the app needs from an engine. Coordinates are frame pixels.

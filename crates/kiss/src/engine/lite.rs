@@ -300,7 +300,7 @@ impl Engine for Lite {
 
     fn handle(&mut self, msg: EngineMsg) -> Handled {
         match msg {
-            EngineMsg::Wake => Handled::None,
+            EngineMsg::Wake | EngineMsg::Remote(_) => Handled::None,
             EngineMsg::Navigate(options) => Handled::WantsNavigate(options),
             EngineMsg::Page { seq, result } => {
                 if seq != self.seq {
@@ -562,6 +562,7 @@ mod tests {
                 EngineMsg::Wake => "wake".to_string(),
                 EngineMsg::Page { .. } => "page".to_string(),
                 EngineMsg::Navigate(options) => format!("navigate {}", options.url),
+                EngineMsg::Remote(_) => "remote".to_string(),
             };
             sink.lock().unwrap().push(text);
         });

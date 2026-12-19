@@ -4,52 +4,7 @@
 //! queries (kitty graphics, DA1, cell size, XTVERSION), which general-purpose
 //! input crates swallow.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct Mods {
-    pub shift: bool,
-    pub alt: bool,
-    pub ctrl: bool,
-}
-
-impl Mods {
-    pub const NONE: Mods = Mods { shift: false, alt: false, ctrl: false };
-    pub const CTRL: Mods = Mods { shift: false, alt: false, ctrl: true };
-    pub const ALT: Mods = Mods { shift: false, alt: true, ctrl: false };
-
-    /// xterm modifier parameter (1 + bitmask)
-    fn from_param(p: u32) -> Mods {
-        let b = p.saturating_sub(1);
-        Mods { shift: b & 1 != 0, alt: b & 2 != 0, ctrl: b & 4 != 0 }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key {
-    Char(char),
-    Enter,
-    Tab,
-    BackTab,
-    Backspace,
-    Esc,
-    Left,
-    Right,
-    Up,
-    Down,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-    Delete,
-    Insert,
-    F(u8),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Button {
-    Left,
-    Middle,
-    Right,
-}
+pub use kiss_proto::{Button, Key, Mods};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseKind {

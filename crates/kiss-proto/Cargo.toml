@@ -1,0 +1,8 @@
+[package]
+name = "kiss-proto"
+version = "0.1.0"
+edition = "2024"
+description = "Messages between kiss and its out-of-process engines"
+publish = false
+
+[dependencies]

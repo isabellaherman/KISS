@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 
 use crate::engine::lite::Lite;
+use crate::engine::remote::{self, Remote};
 use crate::engine::{Engine, EngineMsg, Handled, Pointer};
 use crate::paint::blocks::BlockPainter;
 use crate::paint::iterm::ItermPainter;
@@ -38,6 +39,8 @@ pub struct Options {
     pub zoom: f32,
     /// Built-in tabs: a shell tab next to the browser (`kiss -t` without a multiplexer).
     pub tabs: bool,
+    /// Start with the full engine (Servo, with JavaScript) instead of the light one.
+    pub full: bool,
 }
 
 enum Msg {
@@ -81,7 +84,9 @@ struct Tabs {
 const CSS_PX_PER_COL: f32 = 8.0;
 const LINE_PX: f64 = 48.0;
 const WHEEL_LINES: f64 = 3.0;
-const HINT: &str = "^L address  ^R reload  Alt+←/→ history  ^Q quit";
+const HINT: &str = "^L address  ^R reload  Alt+←/→ history  Alt+J JavaScript  ^Q quit";
+
+type EngineSend = Arc<dyn Fn(EngineMsg) + Send + Sync>;
 
 const START_PAGE: &str = "<!doctype html><html><head><title>KISS Terminal</title><style>\
 body{font:16px system-ui,sans-serif;margin:56px auto;max-width:640px;color:#222;background:#fff}\
@@ -113,6 +118,9 @@ struct App {
     caps: Caps,
     painter: Box<dyn Painter>,
     engine: Box<dyn Engine>,
+    /// The full engine (JavaScript) is the one running.
+    full: bool,
+    engine_send: EngineSend,
     nav: NavBar,
     size: WinSize,
     area: Area,
@@ -427,6 +435,32 @@ impl App {
         }
     }
 
+    /// Swap the light engine for the full one, or back, and load the page again.
+    fn switch_engine(&mut self) {
+        let want_full = !self.full;
+        match make_engine(want_full, self.engine_send.clone()) {
+            Ok(engine) => {
+                let current = self.history.get(self.index).map(|e| e.url.clone());
+                self.engine = engine;
+                self.full = want_full;
+                self.layout();
+                match current {
+                    Some(url) => {
+                        self.pending = Pending::Reload;
+                        if let Ok(url) = url::Url::parse(&url) {
+                            self.engine.navigate(url);
+                        }
+                    }
+                    None => self.open_start_page(),
+                }
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+        self.dirty_chrome = true;
+        self.dirty_page = true;
+    }
+
     fn zoom(&mut self, factor: f32) {
         self.opts.zoom = if factor == 0.0 { 1.0 } else { (self.opts.zoom * factor).clamp(0.25, 5.0) };
         self.layout();
@@ -483,6 +517,14 @@ impl App {
                 }
             }
         }
+        // The full engine learns the title after the page is already showing.
+        if self.full {
+            let title = self.engine.title().unwrap_or_default();
+            if title != self.title {
+                self.title = title;
+                self.dirty_chrome = true;
+            }
+        }
         self.dirty_page = true;
     }
 
@@ -512,6 +554,7 @@ impl App {
             (Key::Char('=' | '+'), false, true) => return self.zoom(1.1),
             (Key::Char('-'), false, true) => return self.zoom(1.0 / 1.1),
             (Key::Char('0'), false, true) => return self.zoom(0.0),
+            (Key::Char('j'), false, true) => return self.switch_engine(),
             _ => {}
         }
 
@@ -619,6 +662,9 @@ impl App {
         }
         if self.engine.loading() {
             return "Loading…".into();
+        }
+        if self.full && !self.title.is_empty() {
+            return format!("{} · JS", self.title);
         }
         self.title.clone()
     }
@@ -768,9 +814,14 @@ pub fn run(opts: Options) -> Result<(), String> {
         let _ = signal_tx.send(Msg::Signal(signal));
     });
     let engine_tx = tx.clone();
-    let send: Arc<dyn Fn(EngineMsg) + Send + Sync> = Arc::new(move |msg| {
+    let send: EngineSend = Arc::new(move |msg| {
         let _ = engine_tx.send(Msg::Engine(msg));
     });
+    // Without the helper, `--full` falls back to the light engine and says so.
+    let (engine, full, engine_error) = match make_engine(opts.full, send.clone()) {
+        Ok(engine) => (engine, opts.full, None),
+        Err(error) => (make_engine(false, send.clone())?, false, Some(error)),
+    };
 
     let frame_interval = Duration::from_millis(1000 / opts.fps.clamp(1, 120) as u64);
     let start = opts.url.clone();
@@ -778,7 +829,9 @@ pub fn run(opts: Options) -> Result<(), String> {
         opts,
         caps,
         painter: Box::new(BlockPainter::new()),
-        engine: Box::new(Lite::new(send, 1, 1, 1.0)),
+        engine,
+        full,
+        engine_send: send,
         nav: NavBar::default(),
         size: tty::size(),
         area: Area { col: 0, row: 1, cols: 0, rows: 0 },
@@ -807,6 +860,9 @@ pub fn run(opts: Options) -> Result<(), String> {
     }
     for event in early_input {
         app.on_input(event);
+    }
+    if let Some(error) = &engine_error {
+        app.error = Some(error.clone());
     }
 
     let mut next_frame = Instant::now();
@@ -878,7 +934,28 @@ pub fn run(opts: Options) -> Result<(), String> {
         }
     }
     tty::restore();
+    if let Some(error) = engine_error {
+        eprintln!("kiss: {error}");
+    }
     Ok(())
+}
+
+/// The light engine, or the full one in its helper process.
+fn make_engine(full: bool, send: EngineSend) -> Result<Box<dyn Engine>, String> {
+    if !full {
+        return Ok(Box::new(Lite::new(send, 1, 1, 1.0)));
+    }
+    let helper = remote::find_helper().ok_or_else(|| {
+        format!(
+            "the full engine is not installed ({} not found next to kiss or on PATH); using the light engine. \
+             Install it with: curl -fsSL https://isabellaherman.github.io/KISS/install.sh | sh -s -- --full",
+            remote::HELPER
+        )
+    })?;
+    match Remote::spawn(&helper, send) {
+        Ok(engine) => Ok(Box::new(engine)),
+        Err(e) => Err(format!("cannot start {}: {e}; using the light engine", helper.display())),
+    }
 }
 
 /// Headless self-test and benchmark: load a page without a terminal, render it
@@ -893,6 +970,7 @@ pub fn selftest(
     mut height: u32,
     png: Option<&str>,
     dump: Option<(u32, u32)>,
+    full: bool,
 ) -> Result<(), String> {
     let t0 = Instant::now();
     let url = url_input::resolve(input)?;
@@ -900,7 +978,8 @@ pub fn selftest(
     let send: Arc<dyn Fn(EngineMsg) + Send + Sync> = Arc::new(move |msg| {
         let _ = tx.send(msg);
     });
-    let mut engine = Lite::new(send, width, height, 1.0);
+    let mut engine = make_engine(full, send)?;
+    engine.resize(width, height, 1.0, None);
     let mut text = TextGrid::default();
     if let Some((cols, rows)) = dump {
         let cell = BlockPainter::new().text_cell().unwrap_or((2, 4));

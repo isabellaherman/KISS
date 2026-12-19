@@ -1344,7 +1344,7 @@ dependencies = [
 
 [[package]]
 name = "kiss"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
@@ -1361,6 +1361,7 @@ dependencies = [
  "fontique",
  "http",
  "keyboard-types",
+ "kiss-proto",
  "kurbo",
  "libc",
  "parley",
@@ -1377,6 +1378,10 @@ dependencies = [
  "vt100",
  "webpki-roots",
 ]
+
+[[package]]
+name = "kiss-proto"
+version = "0.1.0"
 
 [[package]]
 name = "kurbo"

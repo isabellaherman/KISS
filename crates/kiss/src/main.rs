@@ -22,6 +22,10 @@ OPTIONS
                      (same host, same directory): a tmux or zellij tab
                      inside those, otherwise kiss's own tabs (Ctrl+\\
                      switches between the shell and the page)
+        --full       Use the full engine: Servo, with JavaScript. Slower
+                     to start and far heavier than the default light
+                     engine; needs the kiss-engine-servo helper.
+                     Alt+J switches engines while browsing
         --blocks     Draw with block characters (works in every terminal)
         --kitty      Draw real pixels with the kitty graphics protocol
         --iterm      Draw real pixels with iTerm2 inline images
@@ -35,11 +39,12 @@ OPTIONS
 
 KEYS
     Ctrl+L address   Ctrl+R reload   Alt+Left/Right history
-    Alt+plus/minus zoom   Tab next link   Ctrl+Q quit
+    Alt+plus/minus zoom   Tab next link   Alt+J JavaScript on/off
+    Ctrl+Q quit
 ";
 
 fn main() {
-    let mut opts = Options { url: None, painter: PainterChoice::Auto, fps: 30, zoom: 1.0, tabs: false };
+    let mut opts = Options { url: None, painter: PainterChoice::Auto, fps: 30, zoom: 1.0, tabs: false, full: false };
     let mut tab = false;
     let mut selftest = false;
     let mut dump = false;
@@ -76,6 +81,10 @@ fn main() {
                 };
                 forwarded.push(arg);
             }
+            "--full" => {
+                opts.full = true;
+                forwarded.push(arg);
+            }
             "--selftest" => selftest = true,
             "--dump" => (selftest, dump) = (true, true),
             "--png" => png = Some(args.next().unwrap_or_else(|| fail("--png needs a file name".into()))),
@@ -92,7 +101,7 @@ fn main() {
 
     if selftest {
         let target = opts.url.unwrap_or_else(|| fail("--selftest needs a URL".into()));
-        match app::selftest(&target, 1280, 800, png.as_deref(), dump.then_some((100, 40))) {
+        match app::selftest(&target, 1280, 800, png.as_deref(), dump.then_some((100, 40)), opts.full) {
             Ok(()) => return,
             Err(error) => {
                 eprintln!("kiss: selftest failed: {error}");

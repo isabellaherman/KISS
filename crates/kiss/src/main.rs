@@ -31,6 +31,8 @@ OPTIONS
         --iterm      Draw real pixels with iTerm2 inline images
         --zoom N     Page zoom factor (default 1.0)
         --fps N      Maximum frames per second (default 30)
+        --splash     Play the opening animation and exit (it also plays
+                     when kiss is started without an address)
         --selftest   Load the URL without a terminal and print timings
                      (add --png FILE to save what was rendered, or
                      --dump to print the page as block mode shows it)
@@ -85,6 +87,13 @@ fn main() {
                 opts.full = true;
                 forwarded.push(arg);
             }
+            "--splash" => {
+                if ui::splash::play() == ui::splash::Played::No {
+                    eprintln!("kiss: the animation needs a terminal at least 52 columns wide.");
+                    std::process::exit(1);
+                }
+                return;
+            }
             "--selftest" => selftest = true,
             "--dump" => (selftest, dump) = (true, true),
             "--png" => png = Some(args.next().unwrap_or_else(|| fail("--png needs a file name".into()))),
@@ -124,6 +133,11 @@ fn main() {
                 eprintln!("kiss: {reason}; opening here instead.");
             }
         }
+    }
+
+    // Started without an address: the opening animation, then the start page.
+    if opts.url.is_none() && ui::splash::play() == ui::splash::Played::Interrupted {
+        std::process::exit(130);
     }
 
     if let Err(error) = app::run(opts) {

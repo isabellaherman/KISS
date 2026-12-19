@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyrender::ImageRenderer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use atomic_refcell::AtomicRefCell;
-use blitz_dom::{Document, DocumentConfig, FontContext, local_name};
+use blitz_dom::{Document, DocumentConfig, FontContext, UserAgentStylesheet, local_name};
 use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_traits::events::{
     BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, BlitzWheelDelta, BlitzWheelEvent, BlitzWheelPhase,
@@ -23,7 +23,9 @@ use parley::fontique::{Blob, Collection, CollectionOptions, GenericFamily, Sourc
 use smol_str::SmolStr;
 
 use super::net::{Net, Page, message_page};
+use super::text::{self, GlyphChars, TextScene};
 use super::{Engine, EngineMsg, Handled, Pointer};
+use crate::paint::TextGrid;
 use crate::term::input::{Button, Key, Mods};
 
 type Send_ = Arc<dyn Fn(EngineMsg) + Send + Sync>;
@@ -61,7 +63,9 @@ fn font_context() -> FontContext {
     register(blitz_dom::BULLET_FONT);
     let mut sans = register(dejavu::sans::regular());
     sans.extend(register(dejavu::sans::bold()));
-    let mono = register(dejavu::sans_mono::regular());
+    let mut mono = register(dejavu::sans_mono::regular());
+    mono.extend(register(dejavu::sans_mono::bold()));
+    mono.dedup();
     sans.dedup();
     // Our registrations are consulted before the system's, so only step in
     // where the system offers nothing (a server with no fonts installed still
@@ -104,6 +108,10 @@ pub struct Lite {
     seq: u64,
     url: String,
     loading: bool,
+    /// Frame pixels per terminal cell when text is drawn by the terminal.
+    text_cell: Option<(u32, u32)>,
+    text_sheet: Option<UserAgentStylesheet>,
+    glyph_chars: GlyphChars,
 }
 
 impl Lite {
@@ -132,6 +140,9 @@ impl Lite {
             seq: 0,
             url: String::new(),
             loading: false,
+            text_cell: None,
+            text_sheet: None,
+            glyph_chars: GlyphChars::default(),
         }
     }
 
@@ -154,6 +165,9 @@ impl Lite {
                 shell_provider: Some(Arc::new(Shell(self.send.clone()))),
                 html_parser_provider: Some(Arc::new(HtmlProvider)),
                 font_ctx: Some(self.fonts.clone()),
+                ua_stylesheets: std::iter::once(UserAgentStylesheet::default_sheet())
+                    .chain(self.text_sheet.clone())
+                    .collect(),
                 ..Default::default()
             },
         );
@@ -308,10 +322,27 @@ impl Engine for Lite {
         }
     }
 
-    fn resize(&mut self, width: u32, height: u32, scale: f32) {
+    fn resize(&mut self, width: u32, height: u32, scale: f32, text_cell: Option<(u32, u32)>) {
         self.size = (width.max(1), height.max(1));
-        self.scale = scale;
         self.renderer.resize(self.size.0, self.size.1);
+        // The text grid depends on how many CSS pixels one cell covers.
+        if text_cell != self.text_cell || (text_cell.is_some() && scale != self.scale) {
+            let old = self.text_sheet.take();
+            self.text_sheet = text_cell.map(|(w, h)| {
+                let scale = scale.max(0.01);
+                UserAgentStylesheet::parse(&text::stylesheet(w as f32 / scale, h as f32 / scale))
+            });
+            if let Some(doc) = self.doc.as_mut() {
+                if let Some(old) = old {
+                    doc.remove_user_agent_stylesheet(&old);
+                }
+                if let Some(new) = self.text_sheet.clone() {
+                    doc.add_user_agent_stylesheet(new);
+                }
+            }
+        }
+        self.text_cell = text_cell;
+        self.scale = scale;
         let viewport = self.viewport();
         if let Some(doc) = self.doc.as_mut() {
             doc.set_viewport(viewport);
@@ -325,7 +356,7 @@ impl Engine for Lite {
         }
     }
 
-    fn paint(&mut self, rgba: &mut [u8]) {
+    fn paint(&mut self, rgba: &mut [u8], text: Option<&mut TextGrid>) {
         let (w, h) = self.size;
         debug_assert_eq!(rgba.len(), (w * h * 4) as usize);
         let now = self.now();
@@ -338,9 +369,32 @@ impl Engine for Lite {
                 }
                 let doc = self.doc.as_mut().unwrap();
                 rgba.fill(0);
-                self.renderer.render(|scene| blitz_paint::paint_scene(scene, doc, 1.0, w, h, 0, 0), rgba);
+                match (text, self.text_cell) {
+                    (Some(grid), Some(cell)) => {
+                        grid.reset(w, h, cell);
+                        let chars = &mut self.glyph_chars;
+                        self.renderer.render(
+                            |scene| {
+                                let mut scene = TextScene::new(scene, grid, chars);
+                                blitz_paint::paint_scene(&mut scene, doc, 1.0, w, h, 0, 0)
+                            },
+                            rgba,
+                        );
+                    }
+                    (text, _) => {
+                        if let Some(grid) = text {
+                            grid.reset(0, 0, (1, 1));
+                        }
+                        self.renderer.render(|scene| blitz_paint::paint_scene(scene, doc, 1.0, w, h, 0, 0), rgba);
+                    }
+                }
             }
-            None => rgba.fill(255),
+            None => {
+                rgba.fill(255);
+                if let Some(grid) = text {
+                    grid.reset(0, 0, (1, 1));
+                }
+            }
         }
     }
 
@@ -514,7 +568,7 @@ mod tests {
         let mut lite = Lite::new(send, 400, 300, 1.0);
         lite.show("https://example.test/start", PAGE);
         let mut frame = vec![0u8; 400 * 300 * 4];
-        lite.paint(&mut frame);
+        lite.paint(&mut frame, None);
         (lite, log)
     }
 
@@ -532,7 +586,7 @@ mod tests {
     fn paints_opaque_pixels() {
         let (mut lite, _) = engine();
         let mut frame = vec![0u8; 400 * 300 * 4];
-        lite.paint(&mut frame);
+        lite.paint(&mut frame, None);
         // The link text is drawn in the top-left corner: something there is not white.
         let has_ink = frame.chunks_exact(4).take(400 * 40).any(|p| p[3] > 0 && (p[0] < 200 || p[1] < 200));
         assert!(has_ink, "expected link text to be painted");
@@ -572,5 +626,78 @@ mod tests {
         assert!(lite.scroll_to_fragment("end"));
         assert!(lite.scroll_y() > 2500.0);
         assert!(!lite.scroll_to_fragment("missing"));
+    }
+
+    /// A page laid out for a block-mode terminal: 2x4 frame pixels per cell.
+    fn text_engine(html: &str, cols: u32, rows: u32, scale: f32) -> (Lite, TextGrid) {
+        let send: Send_ = Arc::new(|_| {});
+        let mut lite = Lite::new(send, 1, 1, 1.0);
+        lite.resize(cols * 2, rows * 4, scale, Some((2, 4)));
+        lite.show("https://example.test/", html);
+        let mut grid = TextGrid::default();
+        let mut frame = vec![0u8; (cols * 2 * rows * 4 * 4) as usize];
+        lite.paint(&mut frame, Some(&mut grid));
+        (lite, grid)
+    }
+
+    fn lines(grid: &TextGrid) -> Vec<String> {
+        grid.to_text().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+    }
+
+    #[test]
+    fn text_mode_puts_words_on_the_cell_grid() {
+        let html = "<body style=\"margin:0\"><h1>Big title</h1><p style=\"font:30px serif\">Plain <b>bold</b> \
+                    and <a href=\"/x\">a link</a>, done.</p><p>Second paragraph</p></body>";
+        let (_, grid) = text_engine(html, 60, 12, 0.25);
+        assert_eq!(lines(&grid), ["Big title", "Plain bold and a link, done.", "Second paragraph"]);
+        let text = grid.to_text();
+        let row = text.lines().position(|l| l.contains("Plain")).unwrap();
+        let col = text.lines().nth(row).unwrap().find("bold").unwrap();
+        assert!(grid.get(col, row).bold && !grid.get(0, row).bold, "bold must carry over to the terminal");
+        let link = text.lines().nth(row).unwrap().find("link").unwrap();
+        assert_ne!(grid.get(link, row).color, grid.get(0, row).color, "links keep their colour");
+    }
+
+    #[test]
+    fn text_mode_leaves_no_glyph_pixels() {
+        let html = "<body style=\"margin:0;background:#fff\"><p>Some words here</p></body>";
+        let send: Send_ = Arc::new(|_| {});
+        let mut lite = Lite::new(send, 1, 1, 1.0);
+        lite.resize(120, 48, 0.25, Some((2, 4)));
+        lite.show("https://example.test/", html);
+        let mut grid = TextGrid::default();
+        let mut frame = vec![0u8; 120 * 48 * 4];
+        lite.paint(&mut frame, Some(&mut grid));
+        assert!(grid.count > 10);
+        assert!(frame.chunks_exact(4).all(|p| p[0] > 250 && p[1] > 250 && p[2] > 250), "text must not be rasterised");
+    }
+
+    #[test]
+    fn text_hidden_behind_a_box_is_dropped() {
+        let html = "<body style=\"margin:0\"><p style=\"margin:0\">underneath text</p>\
+                    <div style=\"position:absolute;top:0;left:0;width:80px;height:40px;background:#000\"></div></body>";
+        let (_, grid) = text_engine(html, 60, 8, 0.25);
+        // The box covers the first 10 columns (80 CSS px at 8 px per column): "underneath".
+        assert_eq!(lines(&grid), ["text"]);
+    }
+
+    #[test]
+    fn text_mode_follows_zoom() {
+        let html = "<body style=\"margin:0\"><p style=\"margin:0\">zoomed words stay on the grid</p></body>";
+        let (mut lite, _) = text_engine(html, 60, 8, 0.25);
+        lite.resize(120, 32, 0.5, Some((2, 4)));
+        let mut grid = TextGrid::default();
+        let mut frame = vec![0u8; 120 * 32 * 4];
+        lite.paint(&mut frame, Some(&mut grid));
+        assert_eq!(lines(&grid), ["zoomed words stay on the grid"]);
+    }
+
+    #[test]
+    fn pixel_mode_reports_no_text() {
+        let (mut lite, _) = engine();
+        let mut grid = TextGrid::default();
+        let mut frame = vec![0u8; 400 * 300 * 4];
+        lite.paint(&mut frame, Some(&mut grid));
+        assert_eq!(grid.count, 0);
     }
 }

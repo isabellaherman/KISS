@@ -3,6 +3,7 @@
 
 pub mod lite;
 pub mod net;
+pub mod text;
 
 use crate::term::input::{Button, Key, Mods};
 
@@ -31,11 +32,14 @@ pub trait Engine {
     /// Scroll to an anchor in the current page. Returns false if it does not exist.
     fn scroll_to_fragment(&mut self, fragment: &str) -> bool;
     fn handle(&mut self, msg: EngineMsg) -> Handled;
-    fn resize(&mut self, width: u32, height: u32, scale: f32);
+    /// `text_cell` is the frame pixels per terminal cell when the painter
+    /// writes page text as characters; the engine then lays text out on that grid.
+    fn resize(&mut self, width: u32, height: u32, scale: f32, text_cell: Option<(u32, u32)>);
     /// Process pending work. Call before painting.
     fn tick(&mut self);
     /// Render the current page into `rgba` (premultiplied, width*height*4 bytes).
-    fn paint(&mut self, rgba: &mut [u8]);
+    /// With `text`, the page's text goes there instead of into the pixels.
+    fn paint(&mut self, rgba: &mut [u8], text: Option<&mut crate::paint::TextGrid>);
     fn is_animating(&self) -> bool;
 
     fn pointer(&mut self, kind: Pointer, x: f32, y: f32, mods: Mods);

@@ -53,5 +53,9 @@ fn main() {
 
     println!("row 0   : {:?}", screen.contents_between(0, 0, 0, cols));
     println!("last row: {:?}", screen.contents_between(rows - 1, 0, rows - 1, cols));
+    // With a fifth argument, also print the whole screen as text.
+    if args.len() > 5 {
+        println!("{}", screen.contents());
+    }
     println!("alt screen: {}  cursor hidden: {}", screen.alternate_screen(), screen.hide_cursor());
 }

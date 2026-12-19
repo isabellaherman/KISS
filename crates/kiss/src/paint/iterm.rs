@@ -73,7 +73,7 @@ mod tests {
         let mut px = vec![255u8; 100 * 32 * 4];
         px[0..4].copy_from_slice(&[1, 2, 3, 255]);
         let mut out = Vec::new();
-        painter.paint(&Frame { rgba: &px, w: 100, h: 32 }, area, &mut out);
+        painter.paint(&Frame { rgba: &px, w: 100, h: 32, text: None }, area, &mut out);
         let text = String::from_utf8_lossy(&out);
         let images: Vec<&str> = text.split("\x1b]1337;File=").skip(1).collect();
         assert_eq!(images.len(), 2);

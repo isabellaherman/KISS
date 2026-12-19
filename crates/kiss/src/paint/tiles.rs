@@ -116,7 +116,7 @@ mod tests {
     fn first_frame_is_all_dirty_and_covers_the_area() {
         let px = blank();
         let mut tiles = Tiles::default();
-        let d = tiles.dirty(&Frame { rgba: &px, w: 20, h: 12 }, AREA, (4, 2));
+        let d = tiles.dirty(&Frame { rgba: &px, w: 20, h: 12, text: None }, AREA, (4, 2));
         // 10 cols / 4 = 3 tiles wide (4,4,2); 4 rows / 2 = 2 tiles tall.
         assert_eq!(d.len(), 6);
         assert_eq!(d[2], Tile { index: 2, col: 8, row: 1, cols: 2, rows: 2, x: 16, y: 0, w: 4, h: 6 });
@@ -129,11 +129,11 @@ mod tests {
     fn only_the_touched_tile_is_dirty() {
         let mut px = blank();
         let mut tiles = Tiles::default();
-        tiles.dirty(&Frame { rgba: &px, w: 20, h: 12 }, AREA, (4, 2));
-        assert!(tiles.dirty(&Frame { rgba: &px, w: 20, h: 12 }, AREA, (4, 2)).is_empty());
+        tiles.dirty(&Frame { rgba: &px, w: 20, h: 12, text: None }, AREA, (4, 2));
+        assert!(tiles.dirty(&Frame { rgba: &px, w: 20, h: 12, text: None }, AREA, (4, 2)).is_empty());
         // Pixel (17, 7) is in the last column tile of the second tile row.
         px[(7 * 20 + 17) * 4] = 0;
-        let d = tiles.dirty(&Frame { rgba: &px, w: 20, h: 12 }, AREA, (4, 2));
+        let d = tiles.dirty(&Frame { rgba: &px, w: 20, h: 12, text: None }, AREA, (4, 2));
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].index, 5);
     }
@@ -142,7 +142,7 @@ mod tests {
     fn tile_rgb_composites_over_white() {
         let mut px = vec![0u8; 20 * 12 * 4];
         px[0..4].copy_from_slice(&[10, 20, 30, 255]);
-        let frame = Frame { rgba: &px, w: 20, h: 12 };
+        let frame = Frame { rgba: &px, w: 20, h: 12, text: None };
         let tile = Tile { index: 0, col: 0, row: 0, cols: 1, rows: 1, x: 0, y: 0, w: 2, h: 3 };
         let mut rgb = Vec::new();
         tile_rgb(&frame, &tile, &mut rgb);

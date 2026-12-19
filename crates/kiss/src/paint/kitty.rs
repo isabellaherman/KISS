@@ -127,7 +127,7 @@ mod tests {
             p.copy_from_slice(&[(i % 251) as u8, (i % 7) as u8, 9, 255]);
         }
         let mut out = Vec::new();
-        painter.paint(&Frame { rgba: &px, w: 200, h: 80 }, area, &mut out);
+        painter.paint(&Frame { rgba: &px, w: 200, h: 80, text: None }, area, &mut out);
 
         let images = decode(&out);
         assert_eq!(images.len(), 4);
@@ -156,7 +156,7 @@ mod tests {
             p[2] = (s >> 8) as u8;
         }
         let mut out = Vec::new();
-        painter.paint(&Frame { rgba: &px, w: 320, h: 128 }, area, &mut out);
+        painter.paint(&Frame { rgba: &px, w: 320, h: 128, text: None }, area, &mut out);
         let text = String::from_utf8_lossy(&out);
         assert!(text.matches("m=1;").count() > 1);
         assert_eq!(text.matches("m=0;").count(), 1);
@@ -175,9 +175,9 @@ mod tests {
         let mut painter = KittyPainter::new((2, 4));
         let px = vec![200u8; 20 * 8 * 4];
         let mut out = Vec::new();
-        painter.paint(&Frame { rgba: &px, w: 20, h: 8 }, area, &mut out);
+        painter.paint(&Frame { rgba: &px, w: 20, h: 8, text: None }, area, &mut out);
         out.clear();
-        painter.paint(&Frame { rgba: &px, w: 20, h: 8 }, area, &mut out);
+        painter.paint(&Frame { rgba: &px, w: 20, h: 8, text: None }, area, &mut out);
         assert!(out.is_empty());
     }
 }

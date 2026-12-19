@@ -11,7 +11,7 @@ use crate::engine::{Engine, EngineMsg, Handled, Pointer};
 use crate::paint::blocks::BlockPainter;
 use crate::paint::iterm::ItermPainter;
 use crate::paint::kitty::KittyPainter;
-use crate::paint::{Area, Frame, Painter};
+use crate::paint::{Area, Frame, Painter, TextGrid};
 use crate::term::caps::{self, Caps};
 use crate::term::input::{Button, Event, Key, Mods, MouseKind, Parser};
 use crate::term::tty::{self, Signal, WinSize};
@@ -81,6 +81,9 @@ struct App {
     size: WinSize,
     area: Area,
     frame: Vec<u8>,
+    /// Page text for painters that write it as characters.
+    text: TextGrid,
+    text_cell: Option<(u32, u32)>,
     frame_size: (u32, u32),
     scale: f32,
     history: Vec<HistoryEntry>,
@@ -140,7 +143,8 @@ impl App {
         } else {
             (w as f32 / self.area.cols as f32) / CSS_PX_PER_COL * self.opts.zoom
         };
-        self.engine.resize(w, h, self.scale);
+        self.text_cell = self.painter.text_cell();
+        self.engine.resize(w, h, self.scale, self.text_cell);
         self.dirty_page = true;
         self.dirty_chrome = true;
     }
@@ -402,8 +406,14 @@ impl App {
 
         if self.dirty_page && self.frame_size.0 > 0 && self.frame_size.1 > 0 {
             self.engine.tick();
-            self.engine.paint(&mut self.frame);
-            let frame = Frame { rgba: &self.frame, w: self.frame_size.0 as usize, h: self.frame_size.1 as usize };
+            let text_on = self.text_cell.is_some();
+            self.engine.paint(&mut self.frame, text_on.then_some(&mut self.text));
+            let frame = Frame {
+                rgba: &self.frame,
+                w: self.frame_size.0 as usize,
+                h: self.frame_size.1 as usize,
+                text: text_on.then_some(&self.text),
+            };
             self.painter.paint(&frame, self.area, &mut self.out);
         }
         let page_wrote = self.out.len() > base;
@@ -497,6 +507,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         size: tty::size(),
         area: Area { col: 0, row: 1, cols: 0, rows: 0 },
         frame: Vec::new(),
+        text: TextGrid::default(),
+        text_cell: None,
         frame_size: (0, 0),
         scale: 1.0,
         history: Vec::new(),
@@ -586,7 +598,16 @@ pub fn run(opts: Options) -> Result<(), String> {
 /// Headless self-test and benchmark: load a page without a terminal, render it
 /// at `width` x `height`, and report timings. Used by CI to prove a binary
 /// works on a given distro, and to track startup cost.
-pub fn selftest(input: &str, width: u32, height: u32, png: Option<&str>) -> Result<(), String> {
+/// Load a page without a terminal and report timings. With `dump`, lay the
+/// page out for a `dump.0` x `dump.1` cell terminal in block mode and print
+/// the text the terminal would show.
+pub fn selftest(
+    input: &str,
+    mut width: u32,
+    mut height: u32,
+    png: Option<&str>,
+    dump: Option<(u32, u32)>,
+) -> Result<(), String> {
     let t0 = Instant::now();
     let url = url_input::resolve(input)?;
     let (tx, rx) = mpsc::channel::<EngineMsg>();
@@ -594,6 +615,12 @@ pub fn selftest(input: &str, width: u32, height: u32, png: Option<&str>) -> Resu
         let _ = tx.send(msg);
     });
     let mut engine = Lite::new(send, width, height, 1.0);
+    let mut text = TextGrid::default();
+    if let Some((cols, rows)) = dump {
+        let cell = BlockPainter::new().text_cell().unwrap_or((2, 4));
+        (width, height) = (cols * cell.0, rows * cell.1);
+        engine.resize(width, height, cell.0 as f32 / CSS_PX_PER_COL, Some(cell));
+    }
     let t_engine = t0.elapsed();
     engine.navigate(url);
 
@@ -619,7 +646,7 @@ pub fn selftest(input: &str, width: u32, height: u32, png: Option<&str>) -> Resu
         }
         engine.tick();
         let p0 = Instant::now();
-        engine.paint(&mut frame);
+        engine.paint(&mut frame, dump.is_some().then_some(&mut text));
         paint_time = p0.elapsed();
         first_frame.get_or_insert(t0.elapsed());
         if Instant::now() > deadline {
@@ -649,13 +676,17 @@ pub fn selftest(input: &str, width: u32, height: u32, png: Option<&str>) -> Resu
     println!("settled      {:.1} ms", total.as_secs_f64() * 1000.0);
     println!("paint        {:.2} ms ({width}x{height})", paint_time.as_secs_f64() * 1000.0);
     println!("ink          {ink_pct:.2} %");
+    if dump.is_some() {
+        println!("characters   {}", text.count);
+        print!("{}", text.to_text());
+    }
     if let Some(error) = failure {
         return Err(format!("page failed to load: {error}"));
     }
     if first_frame.is_none() {
         return Err("no frame was rendered".into());
     }
-    if ink == 0 {
+    if ink == 0 && text.count == 0 {
         return Err("the rendered frame is blank (no text or images were drawn)".into());
     }
     Ok(())

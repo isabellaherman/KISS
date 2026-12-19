@@ -25,7 +25,8 @@ OPTIONS
         --zoom N     Page zoom factor (default 1.0)
         --fps N      Maximum frames per second (default 30)
         --selftest   Load the URL without a terminal and print timings
-                     (add --png FILE to save what was rendered)
+                     (add --png FILE to save what was rendered, or
+                     --dump to print the page as block mode shows it)
     -h, --help       Show this help
     -V, --version    Show the version
 
@@ -38,6 +39,7 @@ fn main() {
     let mut opts = Options { url: None, painter: PainterChoice::Auto, fps: 30, zoom: 1.0 };
     let mut tab = false;
     let mut selftest = false;
+    let mut dump = false;
     let mut png: Option<String> = None;
     let mut words: Vec<String> = Vec::new();
     let mut forwarded: Vec<String> = Vec::new();
@@ -72,6 +74,7 @@ fn main() {
                 forwarded.push(arg);
             }
             "--selftest" => selftest = true,
+            "--dump" => (selftest, dump) = (true, true),
             "--png" => png = Some(args.next().unwrap_or_else(|| fail("--png needs a file name".into()))),
             "--zoom" => opts.zoom = number("--zoom"),
             "--fps" => opts.fps = number("--fps") as u32,
@@ -86,7 +89,7 @@ fn main() {
 
     if selftest {
         let target = opts.url.unwrap_or_else(|| fail("--selftest needs a URL".into()));
-        match app::selftest(&target, 1280, 800, png.as_deref()) {
+        match app::selftest(&target, 1280, 800, png.as_deref(), dump.then_some((100, 40))) {
             Ok(()) => return,
             Err(error) => {
                 eprintln!("kiss: selftest failed: {error}");

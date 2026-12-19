@@ -32,7 +32,8 @@ kiss -t example.com          # open in a new tab of the same session
 
 Options: `--blocks`, `--kitty`, `--iterm` force a drawing method (the default
 is detected), `--zoom N`, `--fps N`. `kiss --selftest URL` loads a page without
-a terminal and prints timings.
+a terminal and prints timings; `kiss --dump URL` also prints the first screen
+as text, the way block mode shows it.
 
 ## How it draws
 
@@ -40,9 +41,12 @@ a terminal and prints timings.
   (kitty, Ghostty, iTerm2 3.6+). The page is split into tiles and only tiles
   that changed are sent, zlib-compressed.
 - **iTerm2 inline images** as a second choice in iTerm2 / WezTerm.
-- **Colour blocks** everywhere else (GNOME Terminal, Alacritty, Terminal.app,
-  ...): each cell shows 2x4 pixels as a quadrant glyph, and only cells that
-  changed are rewritten. Text is not legible in this mode yet (see roadmap).
+- **Colour blocks and real text** everywhere else (GNOME Terminal, Alacritty,
+  Terminal.app, ...): boxes and images are drawn as quadrant glyphs, 2x4
+  pixels per cell, and the page's text is written as ordinary terminal
+  characters, so it is as sharp as the rest of your terminal. To make that
+  possible, pages are laid out with one monospace font at one size in this
+  mode. Only cells that changed are rewritten.
 
 Every frame is wrapped in a synchronized update, written with a single
 `write`, and nothing is drawn while the page is idle.
@@ -78,10 +82,9 @@ roadmap.
 
 ## Roadmap
 
-1. Terminal text in block mode, so pages are readable in every terminal.
-2. Built-in tabs for `kiss -t` when no multiplexer is running.
-3. Optional full engine (Servo, with JavaScript) as a separate helper, on demand.
-4. Sixel output.
+1. Built-in tabs for `kiss -t` when no multiplexer is running.
+2. Optional full engine (Servo, with JavaScript) as a separate helper, on demand.
+3. Sixel output.
 
 ## Build
 

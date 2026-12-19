@@ -1344,7 +1344,7 @@ dependencies = [
 
 [[package]]
 name = "kiss"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
@@ -1361,14 +1361,18 @@ dependencies = [
  "fontique",
  "http",
  "keyboard-types",
+ "kurbo",
  "libc",
  "parley",
+ "peniko",
  "png",
  "reqwest",
  "rustls",
  "rustls-native-certs",
+ "skrifa",
  "smol_str",
  "tokio",
+ "unicode-width",
  "url",
  "vt100",
  "webpki-roots",

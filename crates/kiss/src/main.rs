@@ -4,6 +4,7 @@ mod app;
 mod engine;
 mod paint;
 mod shell;
+mod stats;
 mod tabs;
 mod term;
 mod ui;

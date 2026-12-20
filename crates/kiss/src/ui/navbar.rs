@@ -199,25 +199,60 @@ impl NavBar {
     }
 }
 
-/// Draw the status line on `row`: `left` message, `right` hint, both truncated.
-pub fn render_status(row: u16, cols: u16, left: &str, right: &str, out: &mut Vec<u8>) {
+/// Columns the message on the left always keeps.
+const STATUS_LEFT_MIN: usize = 12;
+/// Columns kept for the numbers, long and short form, so that the line does
+/// not rearrange itself when a number gains a digit.
+const STATS_ROOM: [usize; 2] = [58, 36];
+
+/// What fits on a status line `cols` wide: which form of the numbers (0 long,
+/// 1 short) and which hint. Wider terminals get more; the numbers go before
+/// the keys do, down to the hint that says how to quit.
+fn status_layout(cols: usize, stats: [&str; 2], hints: &[&str]) -> (Option<usize>, Option<usize>) {
+    let room = |form: usize| STATS_ROOM[form].max(stats[form].chars().count());
+    let fits = |form: Option<usize>, hint: Option<usize>| {
+        let stats = form.map_or(0, |f| 2 + room(f));
+        let hint = hint.map_or(0, |h| 2 + hints[h].chars().count());
+        cols >= 1 + STATUS_LEFT_MIN + stats + hint + 1
+    };
+    let last = hints.len().checked_sub(1);
+    let have_stats = !stats[0].is_empty();
+    let mut choices: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+    if have_stats {
+        choices.extend((0..hints.len()).map(|h| (Some(0), Some(h))));
+        choices.push((Some(1), last));
+        choices.push((Some(1), None));
+    }
+    choices.extend((0..hints.len()).map(|h| (None, Some(h))));
+    choices.into_iter().find(|&(form, hint)| fits(form, hint)).unwrap_or((None, None))
+}
+
+/// Draw the status line on `row`: the `left` message, then as much as fits of
+/// the numbers (`stats`: long and short form) and of `hints` (longest first).
+pub fn render_status(row: u16, cols: u16, left: &str, stats: [&str; 2], hints: &[&str], out: &mut Vec<u8>) {
     push_goto(out, row, 0);
     out.extend_from_slice(b"\x1b[0m");
     out.extend_from_slice(BAR_BG);
     out.extend_from_slice(BAR_FG);
     let cols = cols as usize;
-    let right_len = right.chars().count();
-    let show_right = cols > right_len + 12;
-    let left_room = if show_right { cols - right_len - 2 } else { cols.saturating_sub(1) };
+    let (form, hint) = status_layout(cols, stats, hints);
+    let numbers = form.map(|f| format!("{:>width$}", stats[f], width = STATS_ROOM[f])).unwrap_or_default();
+    let hint = hint.map_or("", |h| hints[h]);
+    let between = if numbers.is_empty() || hint.is_empty() { 0 } else { 2 };
+    let right_len = numbers.chars().count() + between + hint.chars().count();
+
+    let left_room = if right_len > 0 { cols.saturating_sub(right_len + 2) } else { cols.saturating_sub(1) };
     out.push(b' ');
     let left: String = left.chars().filter(|c| !c.is_control()).take(left_room.saturating_sub(1)).collect();
     let mut used = 1 + left.chars().count();
     out.extend_from_slice(left.as_bytes());
-    if show_right {
+    if right_len > 0 && cols > used + right_len {
         let gap = cols - used - right_len - 1;
         out.extend(std::iter::repeat_n(b' ', gap));
+        out.extend_from_slice(numbers.as_bytes());
+        out.extend(std::iter::repeat_n(b' ', between));
         out.extend_from_slice(BAR_DIM);
-        out.extend_from_slice(right.as_bytes());
+        out.extend_from_slice(hint.as_bytes());
         used += gap + right_len;
     }
     out.extend(std::iter::repeat_n(b' ', cols.saturating_sub(used)));
@@ -293,7 +328,7 @@ mod tests {
         let bar = NavBar { url: "https://example.com/a/very/long/path/that/overflows".into(), ..Default::default() };
         let mut out = Vec::new();
         bar.render(30, &mut out);
-        render_status(2, 30, "loading", "^Q quit", &mut out);
+        render_status(2, 30, "loading", ["", ""], &["^Q quit"], &mut out);
         let mut p = vt100::Parser::new(3.try_into().unwrap(), 30.try_into().unwrap(), 0);
         p.process(&out);
         let row0 = p.screen().contents_between(0, 0, 0, 30);
@@ -303,5 +338,50 @@ mod tests {
         assert_eq!(p.screen().contents_between(1, 0, 1, 30).trim(), "");
         let row2 = p.screen().contents_between(2, 0, 2, 30);
         assert!(row2.starts_with(" loading") && row2.trim_end().ends_with("^Q quit"), "{row2:?}");
+    }
+
+    #[test]
+    fn the_status_line_shows_what_fits() {
+        let long = "sent 3.4 MB (12 kB/s)  mem 38 MB  cpu 2%  frame 14 ms";
+        let short = "↑3.4 MB 12 kB/s  38 MB  2%  14 ms";
+        let hints = ["^L address  ^R reload  Alt+←/→ history  Alt+J JavaScript  ^Q quit", "^L address  ^Q quit", "^Q quit"];
+        let line = |cols: u16| {
+            let mut out = Vec::new();
+            render_status(0, cols, "Example Domain", [long, short], &hints, &mut out);
+            let mut p = vt100::Parser::new(2.try_into().unwrap(), cols.try_into().unwrap(), 0);
+            p.process(&out);
+            let row = p.screen().contents_between(0, 0, 0, cols);
+            // Exactly one row, whatever the width.
+            assert_eq!(p.screen().contents_between(1, 0, 1, cols).trim(), "", "{cols} columns spilled");
+            assert!(row.chars().count() <= cols as usize, "{cols}: {row:?}");
+            row.trim_end().to_string()
+        };
+        // Wide: everything.
+        let wide = line(160);
+        assert!(wide.starts_with(" Example Domain") && wide.contains(long) && wide.ends_with(hints[0]), "{wide:?}");
+        // Less room: the keys give way first, the numbers stay.
+        let medium = line(100);
+        assert!(medium.contains(long) && medium.ends_with("  ^L address  ^Q quit") && !medium.contains("reload"), "{medium:?}");
+        // The classic 80 columns: short numbers, and still how to quit.
+        let classic = line(80);
+        assert!(classic.starts_with(" Example Domain") && classic.contains(short) && classic.ends_with("  ^Q quit"), "{classic:?}");
+        assert!(!classic.contains("sent"), "{classic:?}");
+        // Narrow: the numbers alone, then only the way out, then only the message.
+        let narrow = line(56);
+        assert!(narrow.contains(short) && !narrow.contains("quit"), "{narrow:?}");
+        let tiny = line(40);
+        assert!(tiny.ends_with("^Q quit") && !tiny.contains('↑'), "{tiny:?}");
+        assert_eq!(line(18), " Example Domain");
+        // The numbers keep their place when one of them changes length.
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        render_status(0, 100, "x", [long, short], &hints, &mut a);
+        render_status(0, 100, "x", ["sent 3.4 MB (9 kB/s)  mem 38 MB  cpu 2%  frame 14 ms", short], &hints, &mut b);
+        let end = |bytes: &[u8]| {
+            let mut p = vt100::Parser::new(1.try_into().unwrap(), 100.try_into().unwrap(), 0);
+            p.process(bytes);
+            p.screen().contents_between(0, 0, 0, 100).find("frame 14 ms")
+        };
+        assert_eq!(end(&a), end(&b));
     }
 }

@@ -83,6 +83,7 @@ pub fn write_all(mut bytes: &[u8]) {
     while !bytes.is_empty() {
         let n = unsafe { libc::write(STDOUT, bytes.as_ptr().cast(), bytes.len()) };
         if n > 0 {
+            crate::stats::count_sent(n as usize);
             bytes = &bytes[n as usize..];
         } else if n < 0 {
             let err = io::Error::last_os_error();

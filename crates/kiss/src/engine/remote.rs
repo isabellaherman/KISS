@@ -342,6 +342,10 @@ impl Engine for Remote {
     fn hovered_link(&self) -> Option<String> {
         self.status.clone()
     }
+
+    fn helper_pid(&self) -> Option<u32> {
+        Some(self.child.id())
+    }
 }
 
 #[cfg(test)]

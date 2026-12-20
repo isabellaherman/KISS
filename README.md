@@ -69,6 +69,12 @@ opening animation and exits. `kiss --selftest URL` loads a page without
 a terminal and prints timings; `kiss --dump URL` also prints the first screen
 as text, the way block mode shows it.
 
+The bottom line shows what kiss is costing: data sent to the terminal (total
+and per second, which is what a slow SSH link feels), memory, processor and
+the time the last frame took. With `--full`, memory and processor include the
+engine's process. The numbers are refreshed once a second while something is
+happening and not at all when the page is still.
+
 ## How it draws
 
 - **Real pixels** where the terminal supports the kitty graphics protocol

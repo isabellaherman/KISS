@@ -57,6 +57,10 @@ pub trait Engine {
     fn loading(&self) -> bool;
     /// Target of the link under the pointer, if any.
     fn hovered_link(&self) -> Option<String>;
+    /// The process doing this engine's work, when it is not kiss itself.
+    fn helper_pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Outcome of [`Engine::handle`].

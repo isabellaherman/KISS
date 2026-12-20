@@ -16,6 +16,7 @@ use crate::paint::iterm::ItermPainter;
 use crate::paint::kitty::KittyPainter;
 use crate::paint::{Area, Frame, Painter, TextGrid};
 use crate::shell::{self, Shell};
+use crate::stats::{self, Meter};
 use crate::tabs;
 use crate::term::caps::{self, Caps};
 use crate::term::input::{Button, Event, Key, Mods, MouseKind, Parser};
@@ -84,7 +85,10 @@ struct Tabs {
 const CSS_PX_PER_COL: f32 = 8.0;
 const LINE_PX: f64 = 48.0;
 const WHEEL_LINES: f64 = 3.0;
-const HINT: &str = "^L address  ^R reload  Alt+←/→ history  Alt+J JavaScript  ^Q quit";
+/// The keys, longest first: the status line shows the longest that fits
+/// beside the numbers.
+const HINTS: [&str; 3] =
+    ["^L address  ^R reload  Alt+←/→ history  Alt+J JavaScript  ^Q quit", "^L address  ^Q quit", "^Q quit"];
 
 type EngineSend = Arc<dyn Fn(EngineMsg) + Send + Sync>;
 
@@ -136,6 +140,9 @@ struct App {
     title: String,
     error: Option<String>,
     status: String,
+    meter: Meter,
+    /// The next redraw of the bars is only for the meter's numbers.
+    meter_redraw: bool,
     dirty_page: bool,
     dirty_chrome: bool,
     quit: bool,
@@ -676,6 +683,7 @@ impl App {
         if self.size.rows < 4 || self.size.cols < 10 {
             return;
         }
+        let started = Instant::now();
         self.out.clear();
         self.out.extend_from_slice(b"\x1b[?2026h");
         let base = self.out.len();
@@ -707,7 +715,14 @@ impl App {
             self.nav.can_back = self.index > 0;
             self.nav.can_forward = self.index + 1 < self.history.len();
             let cursor = self.nav.render(self.size.cols, &mut self.out);
-            navbar::render_status(self.status_row(), self.size.cols, &self.status, HINT, &mut self.out);
+            navbar::render_status(
+                self.status_row(),
+                self.size.cols,
+                &self.status,
+                self.meter.text(),
+                &HINTS,
+                &mut self.out,
+            );
             if let (Some(bar), Some(tabs)) = (bar, self.tabs.as_mut()) {
                 tabbar::render(self.size.rows - 1, self.size.cols, &bar.0, bar.1, &mut self.out);
                 tabs.drawn = Some(bar);
@@ -720,6 +735,31 @@ impl App {
         if self.out.len() > base {
             self.out.extend_from_slice(b"\x1b[?2026l");
             tty::write_all(&self.out);
+        }
+        if page_wrote {
+            // From the engine's work to the last byte handed to the terminal.
+            let now = Instant::now();
+            self.meter.frame(now - started);
+            self.touch_meter(now);
+        } else if self.meter_redraw && self.out.len() > base {
+            self.meter.own_redraw(self.out.len());
+        }
+        self.meter_redraw = false;
+    }
+
+    /// Something happened that the numbers in the status line should follow.
+    fn touch_meter(&mut self, now: Instant) {
+        let helper = self.engine.helper_pid();
+        self.meter.touch(now, stats::sent(), || stats::usage_now(helper));
+    }
+
+    /// Refresh the numbers when it is time. They are redrawn only if they changed.
+    fn sample_meter(&mut self, now: Instant) {
+        if self.meter.due().is_some_and(|due| now >= due)
+            && self.meter.sample(now, stats::sent(), stats::usage_now(self.engine.helper_pid()))
+        {
+            self.meter_redraw = !self.dirty_chrome;
+            self.dirty_chrome = true;
         }
     }
 }
@@ -846,6 +886,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         title: String::new(),
         error: None,
         status: String::new(),
+        meter: Meter::new(Instant::now(), stats::sent(), stats::usage_now(None)),
+        meter_redraw: false,
         dirty_page: true,
         dirty_chrome: true,
         quit: false,
@@ -873,6 +915,13 @@ pub fn run(opts: Options) -> Result<(), String> {
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+        } else if let Some(due) = app.meter.due() {
+            // Nothing to draw, but the numbers in the status line are still settling.
+            match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(msg) => Some(msg),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
         } else {
             // Nothing to draw: sleep until something happens (0% CPU when idle).
             match rx.recv() {
@@ -880,6 +929,9 @@ pub fn run(opts: Options) -> Result<(), String> {
                 Err(_) => break,
             }
         };
+        if first.is_some() {
+            app.touch_meter(Instant::now());
+        }
 
         // Handle everything that is queued, keeping only the latest pointer move.
         let mut last_move: Option<Event> = None;
@@ -917,6 +969,7 @@ pub fn run(opts: Options) -> Result<(), String> {
             app.on_input(pending_move);
         }
 
+        app.sample_meter(Instant::now());
         if app.wants_frame() && Instant::now() >= next_frame {
             app.present();
             next_frame = Instant::now() + frame_interval;

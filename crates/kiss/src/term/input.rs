@@ -30,6 +30,9 @@ pub enum Reply {
     TextAreaPx { w: u32, h: u32 },
     /// Terminal name and version (XTVERSION).
     XtVersion(String),
+    /// iTerm2's own report of its cell size, already in device pixels
+    /// (`OSC 1337 ; ReportCellSize = height ; width ; scale`, in points).
+    ItermCell { w: u16, h: u16 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,9 +227,22 @@ fn parse_string(b: &[u8], timed_out: bool) -> Step {
         b'P' if body.starts_with(b">|") => {
             Some(Event::Reply(Reply::XtVersion(String::from_utf8_lossy(&body[2..]).into_owned())))
         }
+        b']' if body.starts_with(b"1337;ReportCellSize=") => iterm_cell(&body[20..]),
         _ => None,
     };
     Step::Done(total, ev)
+}
+
+/// `height;width;scale` in points. Without the scale (iTerm2 before 3.4) the
+/// size in device pixels cannot be known, so the reply is of no use.
+fn iterm_cell(body: &[u8]) -> Option<Event> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut values = text.split(';').map(|v| v.trim().parse::<f32>().ok());
+    let (h, w, scale) = (values.next()??, values.next()??, values.next()??);
+    let px = |points: f32| (points * scale).round();
+    let (w, h) = (px(w), px(h));
+    ((2.0..=1000.0).contains(&w) && (4.0..=1000.0).contains(&h))
+        .then_some(Event::Reply(Reply::ItermCell { w: w as u16, h: h as u16 }))
 }
 
 fn parse_csi(b: &[u8], timed_out: bool) -> Step {
@@ -445,6 +461,14 @@ mod tests {
             parse(b"\x1b_Gi=31;ENOTSUPPORTED\x1b\\"),
             vec![Event::Reply(Reply::KittyGraphics(false))]
         );
+        // iTerm2 says its cell in points and the display's scale: 8.5 x 17 at 2x.
+        assert_eq!(
+            parse(b"\x1b]1337;ReportCellSize=17;8.5;2\x1b\\\x1b[?62;4c"),
+            vec![Event::Reply(Reply::ItermCell { w: 17, h: 34 }), Event::Reply(Reply::Da1 { sixel: true })]
+        );
+        // Without the scale, or with nonsense, there is nothing to use.
+        assert_eq!(parse(b"\x1b]1337;ReportCellSize=17;8\x07"), vec![]);
+        assert_eq!(parse(b"\x1b]1337;ReportCellSize=0;0;2\x07"), vec![]);
     }
 
     #[test]

@@ -63,8 +63,8 @@ kiss --full app.example.com  # with JavaScript (the optional full engine, see be
 | `Ctrl+Q` | quit (with `-t`: close the browser tab) |
 | `Ctrl+\` | with `-t`: switch between the shell tab and the browser tab |
 
-Options: `--blocks`, `--kitty`, `--iterm` force a drawing method (the default
-is detected), `--full`, `--zoom N`, `--fps N`. `kiss --splash` plays the
+Options: `--blocks`, `--kitty`, `--sixel`, `--iterm` force a drawing method
+(the default is detected), `--full`, `--zoom N`, `--fps N`. `kiss --splash` plays the
 opening animation and exits. `kiss --selftest URL` loads a page without
 a terminal and prints timings; `kiss --dump URL` also prints the first screen
 as text, the way block mode shows it.
@@ -77,16 +77,25 @@ happening and not at all when the page is still.
 
 ## How it draws
 
+kiss picks the best method the terminal can show without asking you anything:
+
 - **Real pixels** where the terminal supports the kitty graphics protocol
-  (kitty, Ghostty, iTerm2 3.6+). The page is split into tiles and only tiles
+  (kitty, Ghostty, newer iTerm2). The page is split into tiles and only tiles
   that changed are sent, zlib-compressed.
-- **iTerm2 inline images** as a second choice in iTerm2 / WezTerm.
+- **Sixel images** where the terminal has those instead (older iTerm2,
+  WezTerm, Konsole, Windows Terminal, foot, xterm). Also real pixels, tile by
+  tile, but at most 256 colours per tile, so photographs lose some, and more
+  data on the wire.
 - **Colour blocks and real text** everywhere else (GNOME Terminal, Alacritty,
   Terminal.app, ...): boxes and images are drawn as quadrant glyphs, 2x4
   pixels per cell, and the page's text is written as ordinary terminal
   characters, so it is as sharp as the rest of your terminal. To make that
   possible, pages are laid out with one monospace font at one size in this
   mode. Only cells that changed are rewritten.
+
+iTerm2's own inline images are only used when asked for with `--iterm`:
+iTerm2 puts up an "Allow Terminal-Initiated Display?" question for every image
+a program sends that way, and kiss sends one per changed tile.
 
 Every frame is wrapped in a synchronized update, written with a single
 `write`, and nothing is drawn while the page is idle.

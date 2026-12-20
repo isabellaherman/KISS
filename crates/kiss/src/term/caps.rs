@@ -17,11 +17,19 @@ pub struct Caps {
     pub name: String,
     /// Cell size in pixels, when the terminal reports it.
     pub cell: Option<(u16, u16)>,
+    /// Cell size in device pixels as iTerm2 itself states it: exact, where
+    /// the other sources can be off by a pixel.
+    pub exact_cell: Option<(u16, u16)>,
 }
 
+/// Asks iTerm2 for its exact cell size. Other terminals ignore it.
+pub const ITERM_CELL_QUERY: &[u8] = b"\x1b]1337;ReportCellSize\x1b\\";
+
 /// Kitty graphics query (1x1 RGB image, query only), cell size, text area size,
-/// XTVERSION, and DA1 last: every terminal answers DA1, so it marks the end.
-const QUERIES: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[14t\x1b[>q\x1b[c";
+/// iTerm2's cell size, XTVERSION, and DA1 last: every terminal answers DA1,
+/// so it marks the end.
+const QUERIES: &[u8] =
+    b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[14t\x1b]1337;ReportCellSize\x1b\\\x1b[>q\x1b[c";
 
 /// Longest we wait for the terminal to answer. Local terminals answer in a few
 /// milliseconds; this only bounds a slow SSH link or a terminal that never
@@ -31,7 +39,8 @@ const TIMEOUT: Duration = Duration::from_millis(400);
 /// Detect capabilities. Must be called in raw mode. Any real key presses that
 /// arrive meanwhile are returned so they are not lost.
 pub fn detect() -> (Caps, Vec<Event>) {
-    let mut caps = Caps { kitty: false, sixel: false, iterm: false, name: String::new(), cell: None };
+    let mut caps =
+        Caps { kitty: false, sixel: false, iterm: false, name: String::new(), cell: None, exact_cell: None };
     let mut text_px: Option<(u32, u32)> = None;
     let mut leftover = Vec::new();
 
@@ -58,6 +67,7 @@ pub fn detect() -> (Caps, Vec<Event>) {
                 Event::Reply(Reply::CellSize { w, h }) if w > 0 && h > 0 => caps.cell = Some((w, h)),
                 Event::Reply(Reply::TextAreaPx { w, h }) => text_px = Some((w, h)),
                 Event::Reply(Reply::XtVersion(name)) => caps.name = name,
+                Event::Reply(Reply::ItermCell { w, h }) => caps.exact_cell = Some((w, h)),
                 Event::Reply(Reply::Da1 { sixel }) => {
                     caps.sixel = sixel;
                     done = true;

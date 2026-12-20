@@ -3,6 +3,7 @@
 pub mod blocks;
 pub mod iterm;
 pub mod kitty;
+pub mod sixel;
 pub mod tiles;
 
 /// A rendered page frame: premultiplied RGBA8, row-major.

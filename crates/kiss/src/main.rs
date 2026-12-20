@@ -29,7 +29,9 @@ OPTIONS
                      Alt+J switches engines while browsing
         --blocks     Draw with block characters (works in every terminal)
         --kitty      Draw real pixels with the kitty graphics protocol
-        --iterm      Draw real pixels with iTerm2 inline images
+        --sixel      Draw real pixels with sixel images
+        --iterm      Draw real pixels with iTerm2 inline images (iTerm2
+                     asks for confirmation before showing each one)
         --zoom N     Page zoom factor (default 1.0)
         --fps N      Maximum frames per second (default 30)
         --splash     Play the opening animation and exit (it also plays
@@ -76,10 +78,11 @@ fn main() {
                 return;
             }
             "-t" | "--tab" => tab = true,
-            "--blocks" | "--kitty" | "--iterm" => {
+            "--blocks" | "--kitty" | "--sixel" | "--iterm" => {
                 opts.painter = match arg.as_str() {
                     "--blocks" => PainterChoice::Blocks,
                     "--kitty" => PainterChoice::Kitty,
+                    "--sixel" => PainterChoice::Sixel,
                     _ => PainterChoice::Iterm,
                 };
                 forwarded.push(arg);

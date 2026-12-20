@@ -14,12 +14,13 @@ use crate::engine::{Engine, EngineMsg, Handled, Pointer};
 use crate::paint::blocks::BlockPainter;
 use crate::paint::iterm::ItermPainter;
 use crate::paint::kitty::KittyPainter;
+use crate::paint::sixel::SixelPainter;
 use crate::paint::{Area, Frame, Painter, TextGrid};
 use crate::shell::{self, Shell};
 use crate::stats::{self, Meter};
 use crate::tabs;
 use crate::term::caps::{self, Caps};
-use crate::term::input::{Button, Event, Key, Mods, MouseKind, Parser};
+use crate::term::input::{Button, Event, Key, Mods, MouseKind, Parser, Reply};
 use crate::term::tty::{self, Signal, WinSize};
 use crate::ui::navbar::{self, NavAction, NavBar};
 use crate::ui::tabbar;
@@ -30,6 +31,7 @@ pub enum PainterChoice {
     Auto,
     Blocks,
     Kitty,
+    Sixel,
     Iterm,
 }
 
@@ -150,10 +152,15 @@ struct App {
     tabs: Option<Tabs>,
 }
 
+/// The drawing method for this terminal: the best one it can show without
+/// asking the user anything. iTerm2's inline images are never picked here:
+/// iTerm2 puts up a confirmation for every one of them, so they are only
+/// used on request (`--iterm`).
 fn pick_painter(choice: PainterChoice, caps: &Caps) -> PainterChoice {
+    let cell_known = caps.cell.is_some() || caps.exact_cell.is_some();
     match choice {
-        PainterChoice::Auto if caps.kitty && caps.cell.is_some() => PainterChoice::Kitty,
-        PainterChoice::Auto if caps.iterm && caps.cell.is_some() => PainterChoice::Iterm,
+        PainterChoice::Auto if caps.kitty && cell_known => PainterChoice::Kitty,
+        PainterChoice::Auto if caps.sixel && cell_known => PainterChoice::Sixel,
         PainterChoice::Auto => PainterChoice::Blocks,
         other => other,
     }
@@ -162,21 +169,31 @@ fn pick_painter(choice: PainterChoice, caps: &Caps) -> PainterChoice {
 fn make_painter(choice: PainterChoice, cell: (u16, u16)) -> Box<dyn Painter> {
     match choice {
         PainterChoice::Kitty => Box::new(KittyPainter::new(cell)),
+        PainterChoice::Sixel => Box::new(SixelPainter::new(cell)),
         PainterChoice::Iterm => Box::new(ItermPainter::new(cell)),
         _ => Box::new(BlockPainter::new()),
     }
 }
 
-/// Pixel size of one cell: prefer what the kernel reports now (it follows font
-/// zoom), then the terminal's answer at startup, then a common default.
+/// Pixel size of one cell: what the kernel reports now (it follows font zoom),
+/// then the terminal's answer at startup, then a common default.
+///
+/// The kernel's figure is the window's pixels divided by its cells, margins
+/// included, so it can be a pixel too large. That does not matter to painters
+/// that give images a size in cells, but a sixel image a pixel too tall spills
+/// into the next row. Where iTerm2 states its exact cell size, that is used,
+/// unless the two disagree by more than a pixel (the font was zoomed since).
 fn cell_size(size: WinSize, caps: &Caps) -> (u16, u16) {
-    if size.xpx > 0 && size.ypx > 0 && size.cols > 0 && size.rows > 0 {
-        let cell = (size.xpx / size.cols, size.ypx / size.rows);
-        if cell.0 >= 2 && cell.1 >= 4 {
-            return cell;
+    let kernel = (size.xpx > 0 && size.ypx > 0 && size.cols > 0 && size.rows > 0)
+        .then(|| (size.xpx / size.cols, size.ypx / size.rows))
+        .filter(|cell| cell.0 >= 2 && cell.1 >= 4);
+    if let Some(exact) = caps.exact_cell {
+        let agrees = |k: (u16, u16)| k.0.abs_diff(exact.0) <= 1 && k.1.abs_diff(exact.1) <= 1;
+        if kernel.is_none_or(agrees) {
+            return exact;
         }
     }
-    caps.cell.unwrap_or((8, 16))
+    kernel.or(caps.cell).unwrap_or((8, 16))
 }
 
 impl App {
@@ -656,6 +673,15 @@ impl App {
                     self.dirty_page = true;
                 }
             }
+            // iTerm2 answering the question asked after a resize (see `run`).
+            Event::Reply(Reply::ItermCell { w, h }) => {
+                let before = cell_size(self.size, &self.caps);
+                self.caps.exact_cell = Some((w, h));
+                if cell_size(self.size, &self.caps) != before {
+                    self.layout();
+                    tty::write_all(b"\x1b[0m\x1b[2J");
+                }
+            }
             Event::Reply(_) => {}
         }
     }
@@ -952,6 +978,10 @@ pub fn run(opts: Options) -> Result<(), String> {
                 Msg::Signal(Signal::Resize) => {
                     app.layout();
                     tty::write_all(b"\x1b[0m\x1b[2J");
+                    if app.caps.exact_cell.is_some() {
+                        // The font may have been zoomed: ask for the cell size again.
+                        tty::write_all(caps::ITERM_CELL_QUERY);
+                    }
                 }
                 Msg::Engine(msg) => app.on_engine(msg),
                 Msg::Raw(bytes) => {
@@ -1117,4 +1147,53 @@ pub fn selftest(
         return Err("the rendered frame is blank (no text or images were drawn)".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps(kitty: bool, sixel: bool, iterm: bool) -> Caps {
+        Caps { kitty, sixel, iterm, name: String::new(), cell: Some((8, 16)), exact_cell: None }
+    }
+
+    #[test]
+    fn the_method_picked_never_makes_the_terminal_ask_the_user() {
+        use PainterChoice::*;
+        // kitty graphics first, sixel second, characters otherwise.
+        assert_eq!(pick_painter(Auto, &caps(true, true, true)), Kitty);
+        assert_eq!(pick_painter(Auto, &caps(false, true, true)), Sixel);
+        assert_eq!(pick_painter(Auto, &caps(false, true, false)), Sixel);
+        assert_eq!(pick_painter(Auto, &caps(false, false, false)), Blocks);
+        // An iTerm2 with only its inline images gets characters, not a
+        // confirmation box per image.
+        assert_eq!(pick_painter(Auto, &caps(false, false, true)), Blocks);
+        // Pixels need a known cell size.
+        let blind = Caps { cell: None, ..caps(true, true, true) };
+        assert_eq!(pick_painter(Auto, &blind), Blocks);
+        let told = Caps { exact_cell: Some((16, 34)), ..blind };
+        assert_eq!(pick_painter(Auto, &told), Kitty);
+        // What is asked for is what is used.
+        for choice in [Blocks, Kitty, Sixel, Iterm] {
+            assert_eq!(pick_painter(choice, &caps(false, false, false)), choice);
+        }
+    }
+
+    #[test]
+    fn the_cell_size_is_the_exact_one_when_the_terminal_states_it() {
+        // iTerm2 3.4 at 2x: 120x40 cells of 16x34, margins included in the kernel's size.
+        let size = WinSize { cols: 120, rows: 40, xpx: 1940, ypx: 1400 };
+        let mut caps = caps(false, true, true);
+        assert_eq!(cell_size(size, &caps), (16, 35)); // a pixel too tall
+        caps.exact_cell = Some((16, 34));
+        assert_eq!(cell_size(size, &caps), (16, 34));
+        // The font was zoomed and the answer is stale: trust the kernel until the new one arrives.
+        let zoomed = WinSize { cols: 96, rows: 32, xpx: 1940, ypx: 1400 };
+        assert_eq!(cell_size(zoomed, &caps), (20, 43));
+        // No pixel size from the kernel (some SSH setups): the exact one, then the startup answer.
+        let bare = WinSize { cols: 120, rows: 40, xpx: 0, ypx: 0 };
+        assert_eq!(cell_size(bare, &caps), (16, 34));
+        caps.exact_cell = None;
+        assert_eq!(cell_size(bare, &caps), (8, 16));
+    }
 }

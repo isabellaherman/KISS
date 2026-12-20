@@ -2,7 +2,10 @@
 """Dev tool: run kiss inside a pseudo-terminal, answer its capability queries,
 send scripted input, and save everything it wrote.
 
-usage: ptyrun.py OUT.bin ROWS COLS [--kitty CELLW CELLH] [--keys 'spec'] [--wait S] -- kiss args...
+usage: ptyrun.py OUT.bin ROWS COLS [--kitty CELLW CELLH | --old-iterm PTW PTH SCALE] [--keys 'spec'] [--wait S] -- kiss args...
+--kitty answers like a terminal with the kitty graphics protocol and cells of CELLW x CELLH pixels.
+--old-iterm answers like iTerm2 3.4: no kitty graphics, sixel, cells of PTW x PTH points on a display
+of SCALE, a window size in the kernel that includes margins, and its own cell-size report.
 keys spec: comma separated; 'wait:1.5', 'pgdn', 'pgup', 'down', 'click:COL:ROW', 'text:abc', 'enter', 'ctrl-l',
 'ctrl-bslash', 'resize:ROWS:COLS', 'snap:FILE' (save what was captured so far)
 """
@@ -13,11 +16,13 @@ def main():
     sep = argv.index("--")
     opts, cmd = argv[:sep], argv[sep + 1:]
     out_path, rows, cols = opts[0], int(opts[1]), int(opts[2])
-    kitty, keys, wait = None, [], 4.0
+    kitty, iterm, keys, wait = None, None, [], 4.0
     i = 3
     while i < len(opts):
         if opts[i] == "--kitty":
             kitty = (int(opts[i + 1]), int(opts[i + 2])); i += 3
+        elif opts[i] == "--old-iterm":
+            iterm = (float(opts[i + 1]), float(opts[i + 2]), float(opts[i + 3])); i += 4
         elif opts[i] == "--keys":
             keys = opts[i + 1].split(","); i += 2
         elif opts[i] == "--wait":
@@ -32,11 +37,21 @@ def main():
         for var in ("TMUX", "ZELLIJ", "TERM_PROGRAM", "LC_TERMINAL"):
             os.environ.pop(var, None)
         os.execvp(cmd[0], cmd)
-    xpx, ypx = (cols * kitty[0], rows * kitty[1]) if kitty else (0, 0)
+    def pixels(rows, cols):
+        if kitty:
+            return cols * kitty[0], rows * kitty[1]
+        if iterm:
+            # The view in device pixels: the cells, 5 pt of margin on each side,
+            # 2 pt above and below, and most of a row left over by a zoomed window.
+            w, h, scale = iterm
+            return int((cols * w + 10) * scale), int((rows * h + 4 + h - 1) * scale)
+        return 0, 0
+    xpx, ypx = pixels(rows, cols)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, xpx, ypx))
 
     captured = bytearray()
     answered = False
+    CELL_QUERY = b"\x1b]1337;ReportCellSize\x1b\\"
     def pump(seconds):
         nonlocal answered
         end = time.time() + seconds
@@ -59,8 +74,17 @@ def main():
                 reply = b""
                 if kitty:
                     reply += b"\x1b_Gi=31;OK\x1b\\" + b"\x1b[6;%d;%dt" % (kitty[1], kitty[0])
-                reply += b"\x1b[?62;c"
+                if iterm:
+                    # iTerm2 3.4 answers 14t with its window in points, title bar included.
+                    w, h, scale = iterm
+                    reply += b"\x1b[4;%d;%dt" % (int(rows * h) + 60, int(cols * w) + 10)
+                reply += b"\x1b[?62;4c" if iterm else b"\x1b[?62;c"
                 os.write(fd, reply)
+            if iterm:
+                # Only the new bytes (and a query split across two reads) need looking at.
+                recent = captured[-(len(data) + len(CELL_QUERY)):]
+                for _ in range(recent.count(CELL_QUERY) if answered else 0):
+                    os.write(fd, b"\x1b]1337;ReportCellSize=%g;%g;%g\x1b\\" % (iterm[1], iterm[0], iterm[2]))
 
     KEYS = {"pgdn": b"\x1b[6~", "pgup": b"\x1b[5~", "down": b"\x1b[B", "up": b"\x1b[A", "enter": b"\r",
             "ctrl-l": b"\x0c", "ctrl-bslash": b"\x1c", "ctrl-q": b"\x11", "ctrl-d": b"\x04", "ctrl-r": b"\x12", "tab": b"\t", "esc": b"\x1b", "end": b"\x1b[F", "home": b"\x1b[H",
@@ -82,7 +106,7 @@ def main():
         elif key.startswith("resize:"):
             _, r, c = key.split(":")
             rows, cols = int(r), int(c)
-            xpx, ypx = (cols * kitty[0], rows * kitty[1]) if kitty else (0, 0)
+            xpx, ypx = pixels(rows, cols)
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, xpx, ypx))
         elif key.startswith("snap:"):
             open(key[5:], "wb").write(bytes(captured))
